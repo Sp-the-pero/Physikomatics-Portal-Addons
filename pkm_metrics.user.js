@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.2.0
+// @version      5.2.1
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -206,7 +206,7 @@
     }
 
     const baseTitle = title
-      .replace(/\([^)]*(?:25\s*[-/]\s*26|26\s*[-/]\s*27|recording|crash course)[^)]*\)/gi, '')
+      .replace(/\([^)]*(?:25\s*[-/]\s*26|26\s*[-/]\s*27|recording)[^)]*\)/gi, '')
       .replace(/\b(?:25\s*[-/]\s*26|26\s*[-/]\s*27)\b/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -235,12 +235,24 @@
       if (rawTitle) {
         const meta = parseSubjectMeta(rawTitle);
         const prev = store.subjects[subjectId] || {};
+        const resolvedBatchYear = meta.batchYear || prev.batchYear || null;
+        // Never overwrite a specific title like "Maths by Sir Aftab (25-26)" with a generic H1 "Maths by Sir Aftab"
+        const resolvedTitle = (!meta.batchYear && prev.batchYear && prev.title)
+          ? prev.title
+          : meta.title;
+        const resolvedBaseTitle = (!meta.batchYear && prev.batchYear && prev.baseTitle)
+          ? prev.baseTitle
+          : meta.baseTitle;
+        const resolvedBaseKey = (!meta.batchYear && prev.batchYear && prev.baseKey)
+          ? prev.baseKey
+          : meta.baseKey;
+
         const next = {
           subjectId,
-          title: meta.title,
-          baseTitle: meta.baseTitle,
-          baseKey: meta.baseKey,
-          batchYear: meta.batchYear || prev.batchYear || null,
+          title: resolvedTitle,
+          baseTitle: resolvedBaseTitle,
+          baseKey: resolvedBaseKey,
+          batchYear: resolvedBatchYear,
           category: prev.category || null,
           url: window.location.pathname.includes('/recordings') ? (prev.url || null) : window.location.href
         };
@@ -270,10 +282,28 @@
             const title = li.querySelector('h4 strong')?.textContent?.replace(/\s+/g, ' ').trim();
             if (!title) return;
             const meta = parseSubjectMeta(title, sectionHint);
+            const href = li.querySelector('a[href*="/subject/"]')?.getAttribute('href') || '';
+            const hrefSidMatch = href.match(/subject\/([^/?#]+)/);
+            const hrefSid = hrefSidMatch ? hrefSidMatch[1] : null;
+
             Object.values(store.subjects).forEach((sub) => {
-              if (normalizeKey(sub.title) === normalizeKey(meta.title) || (sub.baseKey === meta.baseKey && sub.batchYear === meta.batchYear)) {
+              const idMatch = hrefSid && sub.subjectId === hrefSid;
+              const titleMatch = normalizeKey(sub.title) === normalizeKey(meta.title) ||
+                (sub.baseKey === meta.baseKey && meta.batchYear && sub.batchYear === meta.batchYear);
+
+              if (idMatch || titleMatch) {
                 if (sub.category !== category) {
                   sub.category = category;
+                  changed = true;
+                }
+                if (meta.batchYear && !sub.batchYear) {
+                  sub.batchYear = meta.batchYear;
+                  changed = true;
+                }
+                if (meta.batchYear && !/\b(?:25\s*[-/]\s*26|26\s*[-/]\s*27)\b/.test(sub.title)) {
+                  sub.title = `${meta.baseTitle} (${meta.batchYear})`;
+                  sub.baseTitle = meta.baseTitle;
+                  sub.baseKey = meta.baseKey;
                   changed = true;
                 }
               }
@@ -835,13 +865,25 @@
     });
 
     const groups = new Map();
-    Object.values(subjectsMap).forEach((sub) => {
+    // Process subjects with an explicit batchYear ('25-26' or '26-27') first so
+    // an untagged subject never occupies currSub and gets overwritten later.
+    const sortedSubjects = Object.values(subjectsMap).sort((a, b) => {
+      const aHasYear = (a.batchYear === '25-26' || a.batchYear === '26-27') ? 0 : 1;
+      const bHasYear = (b.batchYear === '25-26' || b.batchYear === '26-27') ? 0 : 1;
+      return aHasYear - bHasYear;
+    });
+
+    sortedSubjects.forEach((sub) => {
       if (!chapterStatsBySubject.has(sub.subjectId) && !sub.batchYear) return;
-      const key = sub.baseKey || normalizeKey(sub.title);
+      // Re-derive baseTitle/baseKey dynamically from sub.title so cached stores
+      // with old stripped keys (e.g. Crash Course) separate immediately.
+      const freshMeta = parseSubjectMeta(sub.title);
+      const key = freshMeta.baseKey || sub.baseKey || normalizeKey(sub.title);
+      const displayBaseTitle = freshMeta.baseTitle || sub.baseTitle || sub.title;
       if (!groups.has(key)) {
         groups.set(key, {
           baseKey: key,
-          baseTitle: sub.baseTitle || sub.title,
+          baseTitle: displayBaseTitle,
           category: sub.category || null,
           oldSub: null,
           currSub: null
@@ -849,13 +891,20 @@
       }
       const g = groups.get(key);
       if (sub.category && !g.category) g.category = sub.category;
+      const chapCount = chapterStatsBySubject.get(sub.subjectId)?.size || 0;
       if (sub.batchYear === '25-26') {
-        g.oldSub = sub;
+        const prevCount = g.oldSub ? (chapterStatsBySubject.get(g.oldSub.subjectId)?.size || 0) : -1;
+        if (!g.oldSub || chapCount > prevCount) {
+          g.oldSub = sub;
+        }
       } else if (sub.batchYear === '26-27') {
-        g.currSub = sub;
+        const prevCount = g.currSub ? (chapterStatsBySubject.get(g.currSub.subjectId)?.size || 0) : -1;
+        if (!g.currSub || chapCount > prevCount) {
+          g.currSub = sub;
+        }
       } else if (!g.currSub) {
         g.currSub = sub;
-      } else if (!g.oldSub) {
+      } else if (!g.oldSub && g.currSub.subjectId !== sub.subjectId) {
         g.oldSub = sub;
       }
     });
@@ -1661,8 +1710,15 @@
         };
         changed = true;
       } else {
-        if (!cur.batchYear && (remoteYear || meta.batchYear)) {
-          cur.batchYear = remoteYear || meta.batchYear;
+        const bestYear = remoteYear || meta.batchYear;
+        if (!cur.batchYear && bestYear) {
+          cur.batchYear = bestYear;
+          changed = true;
+        }
+        if (bestYear && !/\b(?:25\s*[-/]\s*26|26\s*[-/]\s*27)\b/.test(cur.title) && /\b(?:25\s*[-/]\s*26|26\s*[-/]\s*27)\b/.test(meta.title)) {
+          cur.title = meta.title;
+          cur.baseTitle = meta.baseTitle;
+          cur.baseKey = meta.baseKey;
           changed = true;
         }
         if (!cur.category && category) {
