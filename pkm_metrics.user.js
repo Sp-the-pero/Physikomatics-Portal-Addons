@@ -3,6 +3,7 @@
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
 // @version      5.2.0
+// @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
 // @updateURL    https://raw.githubusercontent.com/Sp-the-pero/Physikomatics-Portal-Addons/main/pkm_metrics.user.js
@@ -1693,7 +1694,7 @@
         chapterKey: lec.chapterKey,
         chapterName: lec.chapterName || lec.chapterKey,
         title: lec.title,
-        titleKey: lec.titleKey,
+        titleKey: lec.titleKey || normalizeKey(lec.title),
         seconds: Math.round(sec)
       }]);
     });
@@ -1775,6 +1776,128 @@
     return { pushed, rejected };
   };
 
+  // Reconstruct missing chapterTotals and subject entries from local lectures before pushing
+  const repairAndBackfillStore = (store) => {
+    let changed = false;
+    const countsByChapter = new Map();
+
+    Object.values(store.lectures || {}).forEach((lec) => {
+      if (!lec || !lec.subjectId || !lec.chapterKey) return;
+      if (!lec.titleKey && lec.title) {
+        lec.titleKey = normalizeKey(lec.title);
+        changed = true;
+      }
+
+      const tk = `${lec.subjectId}::${lec.chapterKey}`;
+      const prevInfo = countsByChapter.get(tk) || {
+        count: 0,
+        subjectId: lec.subjectId,
+        chapterId: lec.chapterId || 'unknown-chapter',
+        chapterKey: lec.chapterKey,
+        chapterName: lec.chapterName || lec.chapterKey
+      };
+      prevInfo.count += 1;
+      countsByChapter.set(tk, prevInfo);
+
+      if (!store.subjects[lec.subjectId] && lec.recordingsUrl) {
+        try {
+          const u = new URL(lec.recordingsUrl);
+          const rawSub = u.searchParams.get('subject');
+          if (rawSub) {
+            const meta = parseSubjectMeta(rawSub);
+            store.subjects[lec.subjectId] = {
+              subjectId: lec.subjectId,
+              title: meta.title,
+              baseTitle: meta.baseTitle,
+              baseKey: meta.baseKey,
+              batchYear: meta.batchYear,
+              category: null,
+              url: null
+            };
+            changed = true;
+          }
+        } catch (_) {}
+      }
+    });
+
+    countsByChapter.forEach((info, tk) => {
+      const existing = store.chapterTotals[tk];
+      if (!existing) {
+        store.chapterTotals[tk] = {
+          subjectId: info.subjectId,
+          chapterId: info.chapterId,
+          chapterKey: info.chapterKey,
+          chapterName: info.chapterName,
+          domCount: info.count
+        };
+        changed = true;
+      } else if (info.count > Number(existing.domCount || 0)) {
+        existing.domCount = info.count;
+        changed = true;
+      }
+    });
+
+    return changed;
+  };
+
+  const importBackupJsonFile = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!isObj(parsed)) throw new Error('Invalid JSON structure');
+
+        const store = loadStore();
+        const snap = {
+          lectures: isObj(parsed.lectures) ? parsed.lectures : {},
+          chapterTotals: isObj(parsed.chapterTotals) ? parsed.chapterTotals : {},
+          subjects: isObj(parsed.subjects) ? parsed.subjects : {}
+        };
+
+        // Also preserve completed flags if present in the imported backup
+        Object.values(snap.lectures).forEach((r) => {
+          if (!isObj(r) || !r.subjectId || !r.chapterKey || !r.title) return;
+          const id = `${r.subjectId}::${r.chapterKey}::${normalizeKey(r.title)}`;
+          const sec = Number(r.seconds);
+          const prev = store.lectures[id];
+          store.lectures[id] = {
+            id,
+            subjectId: r.subjectId,
+            chapterId: r.chapterId || prev?.chapterId || 'unknown-chapter',
+            chapterKey: r.chapterKey,
+            chapterName: r.chapterName || prev?.chapterName || r.chapterKey,
+            title: r.title,
+            titleKey: normalizeKey(r.title),
+            seconds: (sec >= MIN_LECTURE_SEC && sec <= MAX_LECTURE_SEC) ? Math.round(sec) : (prev?.seconds || null),
+            completed: Boolean(r.completed || prev?.completed),
+            ytId: r.ytId || prev?.ytId || null,
+            recordingsUrl: r.recordingsUrl || prev?.recordingsUrl || null
+          };
+        });
+
+        mergeRemote(store, snap);
+        repairAndBackfillStore(store);
+        sanitizeStore(store);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+        window.dispatchEvent(new CustomEvent('physiko-store-updated'));
+
+        // Reset remoteCache so every entry in the imported file is verified & pushed to Firebase
+        remoteCache = { lectures: {}, chapterTotals: {}, subjects: {} };
+        lastPullAt = 0;
+        await cloudSync(true);
+      } catch (err) {
+        syncStatus = { state: 'error', msg: `Import failed: ${err?.message || err}` };
+        paintSyncBadge();
+      }
+    };
+    input.click();
+  };
+
   const refreshDoneCheckboxes = (store) => {
     document.querySelectorAll('.physiko-done-wrap input[type="checkbox"]').forEach((cb) => {
       const lec = store.lectures[cb.dataset.lectureId];
@@ -1792,17 +1915,40 @@
       error: ['☁ Sync failed', '#b91c1c']
     };
     const [label, color] = map[syncStatus.state] || map.idle;
-    if (el.textContent !== label) el.textContent = label;
-    el.style.color = color;
-    el.title = (syncStatus.msg ? syncStatus.msg + '\n' : '') + 'Click to sync now';
+    const textEl = el.querySelector('.physiko-sync-text');
+    if (textEl) {
+      if (textEl.textContent !== label) textEl.textContent = label;
+      textEl.style.color = color;
+    }
+    el.title = (syncStatus.msg ? syncStatus.msg + '\n' : '') + 'Click status to sync now, or Import JSON to upload a backup';
   };
 
   const ensureSyncBadge = () => {
     if (document.getElementById('physiko-sync-badge')) return;
     const el = document.createElement('div');
     el.id = 'physiko-sync-badge';
-    el.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;padding:5px 11px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 1px 4px rgba(0,0,0,.12);font-size:12px;font-weight:600;cursor:pointer;user-select:none;';
-    el.addEventListener('click', () => cloudSync(true));
+    el.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 1px 4px rgba(0,0,0,.12);font-size:12px;font-weight:600;user-select:none;';
+
+    const statusSpan = document.createElement('span');
+    statusSpan.className = 'physiko-sync-text';
+    statusSpan.style.cursor = 'pointer';
+    statusSpan.addEventListener('click', () => cloudSync(true));
+
+    const sep = document.createElement('span');
+    sep.textContent = '·';
+    sep.style.color = '#d1d5db';
+
+    const importBtn = document.createElement('span');
+    importBtn.textContent = 'Import JSON';
+    importBtn.style.cssText = 'cursor:pointer;color:#006972;font-weight:700;';
+    importBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      importBackupJsonFile();
+    });
+
+    el.appendChild(statusSpan);
+    el.appendChild(sep);
+    el.appendChild(importBtn);
     document.body.appendChild(el);
     paintSyncBadge();
   };
@@ -1825,10 +1971,17 @@
 
         // No awaits between loadStore and the local write, so local changes can't be lost.
         const store = loadStore();
-        if (mergeRemote(store, remoteCache)) {
+        const pulled = mergeRemote(store, remoteCache);
+        const repaired = repairAndBackfillStore(store);
+        if (pulled || repaired) {
           sanitizeStore(store);
           localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
           window.dispatchEvent(new CustomEvent('physiko-store-updated'));
+        }
+      } else {
+        const store = loadStore();
+        if (repairAndBackfillStore(store)) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
         }
       }
 
@@ -1855,6 +2008,7 @@
 
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Physikomatics: sync now', () => cloudSync(true));
+    GM_registerMenuCommand('Physikomatics: import JSON & upload to cloud', () => importBackupJsonFile());
   }
 
   setInterval(() => { if (!document.hidden) cloudSync(true); }, SYNC_PULL_INTERVAL_MS);
