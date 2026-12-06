@@ -1,1 +1,1916 @@
+// ==UserScript==
+// @name         Physikomatics — Metrics, Progress & Batch Comparison
+// @namespace    https://portal.physikomatics.com/
+// @icon         https://physikomatics.com/physikomatic-symbol.png
+// @version      5.2.0
+// @license      MIT
+// @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
+// @match        https://portal.physikomatics.com/*
+// @updateURL    https://raw.githubusercontent.com/Sp-the-pero/Physikomatics-Portal-Addons/main/pkm_metrics.user.js
+// @downloadURL  https://raw.githubusercontent.com/Sp-the-pero/Physikomatics-Portal-Addons/main/pkm_metrics.user.js
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @connect      physikomatics-data-cloud-default-rtdb.asia-southeast1.firebasedatabase.app
+// @run-at       document-idle
+// ==/UserScript==
 
+
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'physikomatics_chapters_v2';
+  const BAR_WIDTH_PX = 250;
+
+  const FIREBASE_DB_URL = 'https://physikomatics-data-cloud-default-rtdb.asia-southeast1.firebasedatabase.app';
+  const SYNC_PUSH_DEBOUNCE_MS = 2500;
+  const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  // =========================================================================
+  // TUNABLE DELAYS (in milliseconds)
+  // =========================================================================
+  const DELAY_INITIAL_RUN_MS = 600;
+  const DELAY_HISTORY_NAV_MS = 900;
+  const DELAY_MUTATION_DEBOUNCE_MS = 650;
+  // =========================================================================
+
+  let comparisonViewOpen = false;
+  const openAccordions = new Set();
+  let chapterSearchDraft = '';
+  let chapterSearchQuery = '';
+
+  const normalizeKey = (text) => String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+  const escapeHtml = (str) =>
+    String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  // Remove any corrupted/mismatched lecture entries where recordingsUrl's ?chapter=
+  // does not match the entry's chapterKey, or where chapterTotals got inflated.
+  const sanitizeStore = (store) => {
+    let cleaned = false;
+
+    if (!store.subjects || typeof store.subjects !== 'object') {
+      store.subjects = {};
+      cleaned = true;
+    }
+
+    Object.keys(store.lectures).forEach((lecId) => {
+      const lec = store.lectures[lecId];
+      if (!lec || !lec.subjectId || !lec.chapterKey) {
+        delete store.lectures[lecId];
+        cleaned = true;
+        return;
+      }
+      if (lec.recordingsUrl) {
+        try {
+          const urlChap = new URL(lec.recordingsUrl).searchParams.get('chapter');
+          if (urlChap && normalizeKey(urlChap) !== lec.chapterKey) {
+            delete store.lectures[lecId];
+            cleaned = true;
+            return;
+          }
+        } catch (_) {}
+      }
+    });
+
+    Object.keys(store.chapterTotals).forEach((tk) => {
+      const entry = store.chapterTotals[tk];
+      if (!entry || typeof entry.domCount !== 'number' || !(entry.domCount >= 0)) {
+        delete store.chapterTotals[tk];
+        cleaned = true;
+      }
+    });
+
+    return cleaned;
+  };
+
+  const loadStore = () => {
+    try {
+      const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
+      const store = data && typeof data === 'object'
+        ? {
+            lectures: data.lectures || {},
+            chapterTotals: data.chapterTotals || {},
+            subjects: data.subjects || {}
+          }
+        : { lectures: {}, chapterTotals: {}, subjects: {} };
+      if (sanitizeStore(store)) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+      }
+      return store;
+    } catch (_) {
+      return { lectures: {}, chapterTotals: {}, subjects: {} };
+    }
+  };
+
+  const saveStore = (store) => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+    window.dispatchEvent(new CustomEvent('physiko-store-updated'));
+    schedulePush();
+  };
+
+  const parseColonDuration = (str) => {
+    if (!str) return null;
+    const m = String(str).trim().match(/\b(\d{1,3}):([0-5]\d)(?::([0-5]\d))\b/) || String(str).trim().match(/\b([0-5]?\d):([0-5]\d)\b/);
+    if (!m) return null;
+    if (m[3] !== undefined) {
+      return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+    }
+    return Number(m[1]) * 60 + Number(m[2]);
+  };
+
+  const formatCompactDuration = (sec) => {
+    const s = Math.max(0, Math.floor(sec || 0));
+    if (s === 0) return '0m';
+    const h = Math.floor(s / 3600);
+    const m = Math.round((s % 3600) / 60);
+    if (h > 0 && m === 60) return `${h + 1}h`;
+    return h > 0 ? `${h}h ${m}m` : `${Math.max(1, m)}m`;
+  };
+
+  const formatSignedDurationDelta = (deltaSec) => {
+    if (!deltaSec) return '0m';
+    const sign = deltaSec > 0 ? '+' : '-';
+    return `${sign}${formatCompactDuration(Math.abs(deltaSec))}`;
+  };
+
+  const getPrimaryColor = () => {
+    const candidates = [
+      ...document.querySelectorAll('main .bg-primary, main .text-primary, main a[href="/batch"]')
+    ];
+    for (const el of candidates) {
+      const cs = getComputedStyle(el);
+      const bg = cs.backgroundColor;
+      if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && !bg.includes('0.1')) {
+        return bg;
+      }
+      const fg = cs.color;
+      if (fg && fg !== 'rgba(0, 0, 0, 0)' && fg !== 'transparent' && !fg.includes('0.1')) {
+        return fg;
+      }
+    }
+    return '#006972';
+  };
+
+  const toRgba = (color, alpha) => {
+    const m = String(color || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (m) return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${alpha})`;
+    const hex = String(color || '').trim().match(/^#([0-9a-f]{6})$/i);
+    if (hex) {
+      const n = parseInt(hex[1], 16);
+      return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+    }
+    return `rgba(0, 105, 114, ${alpha})`;
+  };
+
+  const getSubjectId = () => {
+    const match = window.location.pathname.match(/subject\/([^/]+)/);
+    return match ? match[1] : 'default-subject';
+  };
+
+  const getChapterIdFromUrl = () => {
+    const match = window.location.pathname.match(/chapter\/([^/]+)/);
+    return match ? match[1] : null;
+  };
+
+  const getChapterNameFromUrl = () => {
+    const ch = new URLSearchParams(window.location.search).get('chapter');
+    return ch ? ch.replace(/\s+/g, ' ').trim() : null;
+  };
+
+  const isSingleLectureView = () => /\/recordings\/[^/?#]+/.test(window.location.pathname);
+
+  const isRecordingsListView = () => window.location.pathname.includes('/recordings') && !isSingleLectureView();
+
+  const extractYtId = (src) => {
+    if (!src) return null;
+    const m = String(src).match(/(?:embed\/|v=|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+    return m ? m[1] : null;
+  };
+
+  const parseSubjectMeta = (rawTitle, sectionHint = '') => {
+    const title = String(rawTitle || '').replace(/^Batch\s*-\s*/i, '').replace(/\s+/g, ' ').trim();
+    let batchYear = null;
+    if (/25\s*[-/]\s*26/.test(title) || /\b2025\b/.test(title)) {
+      batchYear = '25-26';
+    } else if (/26\s*[-/]\s*27/.test(title) || /\b2026\b/.test(title)) {
+      batchYear = '26-27';
+    } else if (/old/i.test(sectionHint)) {
+      batchYear = '25-26';
+    } else if (/current/i.test(sectionHint)) {
+      batchYear = '26-27';
+    }
+
+    const baseTitle = title
+      .replace(/\([^)]*(?:25\s*[-/]\s*26|26\s*[-/]\s*27|recording|crash course)[^)]*\)/gi, '')
+      .replace(/\b(?:25\s*[-/]\s*26|26\s*[-/]\s*27)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    return {
+      title,
+      baseTitle: baseTitle || title,
+      baseKey: normalizeKey(baseTitle || title),
+      batchYear
+    };
+  };
+
+  const syncSubjectMetadata = (store) => {
+    if (!store.subjects) store.subjects = {};
+    let changed = false;
+
+    const subjectId = getSubjectId();
+    if (subjectId && subjectId !== 'default-subject') {
+      const qsTitle = new URLSearchParams(window.location.search).get('title') ||
+        new URLSearchParams(window.location.search).get('subject') || '';
+      const h1Title = !window.location.pathname.includes('/recordings')
+        ? (document.querySelector('main h1')?.textContent || '')
+        : '';
+      const rawTitle = (qsTitle || h1Title).replace(/\s+/g, ' ').trim();
+
+      if (rawTitle) {
+        const meta = parseSubjectMeta(rawTitle);
+        const prev = store.subjects[subjectId] || {};
+        const next = {
+          subjectId,
+          title: meta.title,
+          baseTitle: meta.baseTitle,
+          baseKey: meta.baseKey,
+          batchYear: meta.batchYear || prev.batchYear || null,
+          category: prev.category || null,
+          url: window.location.pathname.includes('/recordings') ? (prev.url || null) : window.location.href
+        };
+
+        if (
+          prev.title !== next.title ||
+          prev.baseKey !== next.baseKey ||
+          prev.batchYear !== next.batchYear ||
+          prev.url !== next.url
+        ) {
+          store.subjects[subjectId] = next;
+          changed = true;
+        }
+      }
+    }
+
+    if (window.location.pathname === '/batch' || window.location.pathname.startsWith('/batch/')) {
+      const collapseItems = [...document.querySelectorAll('main .ant-collapse-item')];
+      collapseItems.forEach((item) => {
+        const category = item.querySelector('.ant-collapse-header strong')?.textContent?.replace(/\s+/g, ' ').trim() || null;
+        if (!category) return;
+        const sections = [...item.querySelectorAll('.py-1')];
+        sections.forEach((sec) => {
+          const sectionHint = sec.querySelector('.mb-1 strong')?.textContent?.trim() || '';
+          const rows = [...sec.querySelectorAll('li.ant-list-item')];
+          rows.forEach((li) => {
+            const title = li.querySelector('h4 strong')?.textContent?.replace(/\s+/g, ' ').trim();
+            if (!title) return;
+            const meta = parseSubjectMeta(title, sectionHint);
+            Object.values(store.subjects).forEach((sub) => {
+              if (normalizeKey(sub.title) === normalizeKey(meta.title) || (sub.baseKey === meta.baseKey && sub.batchYear === meta.batchYear)) {
+                if (sub.category !== category) {
+                  sub.category = category;
+                  changed = true;
+                }
+              }
+            });
+          });
+        });
+      });
+    }
+
+    return changed;
+  };
+
+  // =========================================================================
+  // 1. RECORDINGS LIST EXTRACTION & LECTURE CARD BADGES
+  // =========================================================================
+  const getLectureCards = () => {
+    return [...document.querySelectorAll('main .ant-card')].filter((card) => {
+      if (card.querySelector('.ant-card')) return false;
+      return Boolean(card.querySelector('span[title] strong, span[title]') || /Topics Covered:/i.test(card.textContent || ''));
+    });
+  };
+
+  const findNativeDurationBadge = (card) => {
+    const marked = card.querySelector('[data-physiko-native-badge="1"]');
+    if (marked) return marked;
+
+    const clockIcon = card.querySelector('[aria-label="clock-circle"]');
+    if (clockIcon) {
+      return clockIcon.closest('span.inline-flex') || clockIcon.closest('span') || clockIcon.parentElement;
+    }
+
+    const spans = [...card.querySelectorAll('span')];
+    for (const sp of spans) {
+      if (sp.closest('.physiko-card-duration') || sp.closest('.physiko-done-wrap')) continue;
+      if (sp.querySelector('span')) continue;
+      const txt = sp.textContent.trim();
+      if (/^\d{1,3}:[0-5]\d(?::[0-5]\d)?$/.test(txt)) {
+        return sp.parentElement?.tagName === 'SPAN' ? sp.parentElement : sp;
+      }
+    }
+    return null;
+  };
+
+  const applyPillStyles = (el) => {
+    const primary = getPrimaryColor();
+    el.style.display = 'inline-flex';
+    el.style.alignItems = 'center';
+    el.style.gap = '4px';
+    el.style.padding = '1px 7px';
+    el.style.borderRadius = '9999px';
+    el.style.fontSize = '11px';
+    el.style.fontWeight = '600';
+    el.style.backgroundColor = 'rgba(13, 110, 110, 0.12)';
+    el.style.color = primary;
+    el.style.border = '1px solid rgba(13, 110, 110, 0.28)';
+    el.style.fontVariantNumeric = 'tabular-nums';
+  };
+
+  const renderCardDurationBadge = (card, seconds) => {
+    const nativeBadge = findNativeDurationBadge(card);
+    if (nativeBadge) {
+      card.querySelector('.physiko-card-duration')?.remove();
+
+      if (!nativeBadge.dataset.physikoRawDur) {
+        nativeBadge.dataset.physikoRawDur = nativeBadge.textContent.trim();
+      }
+      nativeBadge.dataset.physikoNativeBadge = '1';
+
+      const rawSec = parseColonDuration(nativeBadge.dataset.physikoRawDur) || seconds;
+      if (rawSec && rawSec > 0) {
+        const compact = formatCompactDuration(rawSec);
+        applyPillStyles(nativeBadge);
+
+        const textNodes = [];
+        const walker = document.createTreeWalker(nativeBadge, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = walker.nextNode())) {
+          if (n.nodeValue && n.nodeValue.trim()) textNodes.push(n);
+        }
+        if (textNodes.length > 0) {
+          textNodes[textNodes.length - 1].nodeValue = compact;
+        } else {
+          nativeBadge.textContent = compact;
+        }
+      }
+      return;
+    }
+
+    if (typeof seconds !== 'number' || seconds <= 0) return;
+
+    const metaRow = card.querySelector('.mt-2.flex.flex-wrap.items-center') ||
+      card.querySelector('.min-w-0.flex-1 > div:last-child');
+    if (!metaRow) return;
+
+    const label = formatCompactDuration(seconds);
+    let badge = card.querySelector('.physiko-card-duration');
+    if (!badge) {
+      const dot = document.createElement('span');
+      dot.className = 'h-1 w-1 rounded-full physiko-card-dot';
+      dot.style.backgroundColor = 'rgb(217, 217, 217)';
+
+      badge = document.createElement('span');
+      badge.className = 'physiko-card-duration';
+      badge.innerHTML = `
+        <svg viewBox="64 64 896 896" width="11" height="11" fill="currentColor" aria-hidden="true">
+          <path d="M512 64C264.6 64 64 264.6 64 512s200.6 448 448 448 448-200.6 448-448S759.4 64 512 64zm0 820c-205.4 0-372-166.6-372-372s166.6-372 372-372 372 166.6 372 372-166.6 372-372 372z"></path>
+          <path d="M686.7 638.6L544.1 535.5V288c0-4.4-3.6-8-8-8H488c-4.4 0-8 3.6-8 8v275.4c0 2.6 1.2 5 3.3 6.5l165.4 120.6c3.6 2.6 8.6 1.8 11.2-1.7l28.6-39c2.6-3.7 1.8-8.7-1.8-11.2z"></path>
+        </svg>
+        <span class="physiko-dur-text"></span>
+      `;
+      metaRow.appendChild(dot);
+      metaRow.appendChild(badge);
+    }
+
+    applyPillStyles(badge);
+    const txtEl = badge.querySelector('.physiko-dur-text');
+    if (txtEl && txtEl.textContent !== label) {
+      txtEl.textContent = label;
+    }
+  };
+
+  const attachDoneToggle = (card, lectureId, store) => {
+    const primary = getPrimaryColor();
+
+    if (card.dataset.physikoDone === '1') {
+      const wrap = card.querySelector('.physiko-done-wrap');
+      if (wrap) {
+        wrap.style.color = '#4b5563';
+        const cb = wrap.querySelector('input[type="checkbox"]');
+        if (cb) cb.style.accentColor = primary;
+      }
+      return;
+    }
+    card.dataset.physikoDone = '1';
+
+    const row = card.querySelector('.ant-card-body > .flex') || card.querySelector('.ant-card-body');
+    if (!row) return;
+
+    const wrap = document.createElement('label');
+    wrap.className = 'physiko-done-wrap';
+    wrap.style.cssText = `
+      display: inline-flex; align-items: center; gap: 5px; margin-left: auto;
+      font-size: 12px; color: #4b5563; cursor: pointer; user-select: none; flex-shrink: 0;
+    `;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = Boolean(store.lectures[lectureId]?.completed);
+    cb.dataset.lectureId = lectureId;
+    cb.style.cssText = `cursor: pointer; accent-color: ${primary}; margin: 0;`;
+
+    const txt = document.createElement('span');
+    txt.textContent = 'Completed';
+
+    wrap.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', (e) => {
+      e.stopPropagation();
+      const latest = loadStore();
+      if (latest.lectures[lectureId]) {
+        latest.lectures[lectureId].completed = cb.checked;
+        saveStore(latest);
+        renderChapterMetrics(latest);
+      }
+    });
+
+    wrap.appendChild(cb);
+    wrap.appendChild(txt);
+    row.appendChild(wrap);
+  };
+
+  const syncRecordingsList = (store) => {
+    if (!isRecordingsListView()) return false;
+
+    const subjectId = getSubjectId();
+    const chapterId = getChapterIdFromUrl() || 'unknown-chapter';
+    const chapterName = getChapterNameFromUrl() || 'Chapter';
+    const chapterKey = normalizeKey(chapterName);
+
+    const cards = getLectureCards();
+    if (!cards.length) return false;
+
+    let changed = false;
+    const totalKey = `${subjectId}::${chapterKey}`;
+    const prevTotal = store.chapterTotals[totalKey];
+    if (!prevTotal || prevTotal.domCount !== cards.length || prevTotal.chapterName !== chapterName) {
+      store.chapterTotals[totalKey] = {
+        subjectId,
+        chapterId,
+        chapterKey,
+        chapterName,
+        domCount: cards.length
+      };
+      changed = true;
+    }
+
+    const activeIds = new Set();
+
+    cards.forEach((card, idx) => {
+      const titleEl = card.querySelector('span[title] strong') || card.querySelector('span[title]');
+      const title = (titleEl?.textContent || titleEl?.getAttribute('title') || `Lecture ${idx + 1}`).replace(/\s+/g, ' ').trim();
+      const titleKey = normalizeKey(title);
+
+      const badgeEl = findNativeDurationBadge(card);
+      const rawBadgeText = badgeEl ? (badgeEl.dataset.physikoRawDur || badgeEl.textContent.trim()) : '';
+      const domSeconds = parseColonDuration(rawBadgeText);
+
+      const id = `${subjectId}::${chapterKey}::${titleKey}`;
+      activeIds.add(id);
+      const prev = store.lectures[id] || {};
+
+      const finalSeconds = typeof prev.seconds === 'number' && prev.seconds > 0
+        ? prev.seconds
+        : (domSeconds && domSeconds > 0 ? domSeconds : null);
+
+      const next = {
+        id,
+        subjectId,
+        chapterId,
+        chapterKey,
+        chapterName,
+        title,
+        titleKey,
+        seconds: finalSeconds,
+        completed: Boolean(prev.completed),
+        ytId: prev.ytId || null,
+        recordingsUrl: window.location.href
+      };
+
+      if (
+        prev.seconds !== next.seconds ||
+        prev.chapterName !== next.chapterName ||
+        prev.chapterId !== next.chapterId ||
+        prev.recordingsUrl !== next.recordingsUrl
+      ) {
+        changed = true;
+      }
+
+      store.lectures[id] = next;
+      attachDoneToggle(card, next.id, store);
+      renderCardDurationBadge(card, finalSeconds);
+    });
+
+    Object.keys(store.lectures).forEach((existingId) => {
+      const lec = store.lectures[existingId];
+      if (lec && lec.subjectId === subjectId && lec.chapterKey === chapterKey && !activeIds.has(existingId)) {
+        delete store.lectures[existingId];
+        changed = true;
+      }
+    });
+
+    return changed;
+  };
+
+  // =========================================================================
+  // 2. YOUTUBE DURATION CAPTURE ON OPENED LECTURE PAGES
+  // =========================================================================
+  const probeOpenedLectureEmbeds = (store) => {
+    const subjectId = getSubjectId();
+    const chapterName = getChapterNameFromUrl();
+    const chapterKey = chapterName ? normalizeKey(chapterName) : null;
+    const h1Text = normalizeKey(document.querySelector('main h1')?.textContent || '');
+    const iframes = [...document.querySelectorAll('iframe[src*="youtube.com/embed"], iframe[src*="youtube-nocookie.com/embed"]')];
+
+    let changed = false;
+
+    iframes.forEach((iframe) => {
+      const ytId = extractYtId(iframe.src);
+      if (!ytId) return;
+
+      Object.values(store.lectures).forEach((lec) => {
+        if (lec.subjectId !== subjectId) return;
+        const chapOk = !chapterKey || lec.chapterKey === chapterKey;
+        const titleOk = h1Text && (lec.titleKey === h1Text || h1Text.includes(lec.titleKey) || lec.titleKey.includes(h1Text));
+        if (chapOk && titleOk && lec.ytId !== ytId) {
+          lec.ytId = ytId;
+          changed = true;
+        }
+      });
+
+      try {
+        iframe.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: iframe.id || 'yt' }), '*');
+        iframe.contentWindow?.postMessage(JSON.stringify({ event: 'command', func: 'getDuration', args: [] }), '*');
+      } catch (_) {}
+    });
+
+    return changed;
+  };
+
+  window.addEventListener('message', (event) => {
+    if (!event.origin || !event.origin.includes('youtube')) return;
+    let payload = event.data;
+    if (typeof payload === 'string') {
+      try { payload = JSON.parse(payload); } catch (_) { return; }
+    }
+    if (!payload || typeof payload !== 'object') return;
+
+    const dur = payload.info?.duration ?? payload.duration;
+    if (typeof dur === 'number' && Number.isFinite(dur) && dur > 10) {
+      const sec = Math.round(dur);
+      const store = loadStore();
+      const subjectId = getSubjectId();
+      const chapterName = getChapterNameFromUrl();
+      const chapterKey = chapterName ? normalizeKey(chapterName) : null;
+      const h1Text = normalizeKey(document.querySelector('main h1')?.textContent || '');
+
+      let updated = false;
+      Object.values(store.lectures).forEach((lec) => {
+        if (lec.subjectId !== subjectId) return;
+        const chapOk = !chapterKey || lec.chapterKey === chapterKey;
+        const titleOk = h1Text && (lec.titleKey === h1Text || h1Text.includes(lec.titleKey) || lec.titleKey.includes(h1Text));
+        if (chapOk && titleOk && lec.seconds !== sec) {
+          lec.seconds = sec;
+          updated = true;
+        }
+      });
+
+      if (updated) {
+        saveStore(store);
+        if (!comparisonViewOpen) {
+          renderChapterMetrics(store);
+          syncRecordingsList(store);
+        }
+      }
+    }
+  });
+
+  // =========================================================================
+  // 3. CHAPTER METRICS & PROGRESS BARS
+  // =========================================================================
+  const findChapterRows = () => {
+    if (comparisonViewOpen) return [];
+    const panel = document.querySelector('[id*="-panel-chapters"]') || document.querySelector('main');
+    if (!panel) return [];
+    return [...panel.querySelectorAll('h5.ant-typography')]
+      .map((h5) => h5.closest('.border-b') || h5.closest('.ant-card > .ant-card-body > div') || h5.parentElement?.parentElement)
+      .filter(Boolean);
+  };
+
+  const renderChapterMetrics = (store) => {
+    if (comparisonViewOpen) return;
+    const subjectId = getSubjectId();
+    const chapterRows = findChapterRows();
+    if (!chapterRows.length) return;
+
+    const primaryColor = getPrimaryColor();
+    const textColor = '#374151';
+    const dotColor = '#9ca3af';
+    const trackColor = '#e5e7eb';
+
+    const statsByChapter = new Map();
+    Object.values(store.lectures).forEach((lec) => {
+      if (lec.subjectId !== subjectId) return;
+      const key = lec.chapterKey;
+      if (!statsByChapter.has(key)) {
+        statsByChapter.set(key, {
+          seenCount: 0,
+          completed: 0,
+          totalSec: 0,
+          doneSec: 0,
+          timedCount: 0
+        });
+      }
+      const st = statsByChapter.get(key);
+      st.seenCount += 1;
+      if (lec.completed) st.completed += 1;
+      if (typeof lec.seconds === 'number' && lec.seconds > 0) {
+        st.totalSec += lec.seconds;
+        st.timedCount += 1;
+        if (lec.completed) st.doneSec += lec.seconds;
+      }
+    });
+
+    chapterRows.forEach((row) => {
+      const titleEl = row.querySelector('h5.ant-typography');
+      if (!titleEl) return;
+
+      row.querySelector('.physiko-chapter-meta')?.remove();
+
+      const headerRow = titleEl.closest('.flex.items-center') || row.querySelector('.group.flex.items-center') || row.firstElementChild;
+      if (!headerRow) return;
+
+      const titleFontSize = getComputedStyle(titleEl).fontSize || '16px';
+      const titlePx = parseFloat(titleFontSize) || 16;
+      const metricFontSize = `${Math.max(12, Math.min(titlePx, Math.round(titlePx * 0.9)))}px`;
+
+      const chapterTitle = titleEl.textContent.replace(/\s+/g, ' ').trim();
+      const key = normalizeKey(chapterTitle);
+      const st = statsByChapter.get(key) || {
+        seenCount: 0,
+        completed: 0,
+        totalSec: 0,
+        doneSec: 0,
+        timedCount: 0
+      };
+
+      const metaTotalInfo = store.chapterTotals[`${subjectId}::${key}`];
+      const expectedTotal = Math.max(st.seenCount, Number(metaTotalInfo?.domCount) || 0);
+      const allDurationsKnown = expectedTotal > 0 && st.timedCount === expectedTotal;
+
+      const infoCol = titleEl.parentElement;
+      if (infoCol) {
+        // Keep the native flex row intact so Tailwind gap-x-3 between "1 Topic" and
+        // "Chapter Level Qs: 180" is never collapsed into inline text.
+        const metaFlexRow = [...infoCol.children].find((el) =>
+          el !== titleEl &&
+          !el.classList?.contains('physiko-sub-highlights') &&
+          /topic/i.test(el.textContent || '')
+        );
+
+        let subLine = infoCol.querySelector('.physiko-sub-highlights');
+        if (!subLine) {
+          subLine = document.createElement('div');
+          subLine.className = 'physiko-sub-highlights';
+        }
+
+        const totalLecBadge = expectedTotal > 0 ? `${expectedTotal} Lectures` : '0 Lectures';
+        const totalTimeBadge = allDurationsKnown
+          ? `Total: ${formatCompactDuration(st.totalSec)}`
+          : (expectedTotal > 0 ? `Timed: ${st.timedCount}/${expectedTotal}` : 'Total: —');
+
+        subLine.innerHTML = `
+          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:rgba(13,110,110,0.12);color:${primaryColor};border:1px solid rgba(13,110,110,0.28);">${totalLecBadge}</span>
+          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:${allDurationsKnown ? 'rgba(13,110,110,0.12)' : '#f3f4f6'};color:${allDurationsKnown ? primaryColor : '#374151'};border:1px solid ${allDurationsKnown ? 'rgba(13,110,110,0.28)' : '#d1d5db'};">${totalTimeBadge}</span>
+        `;
+
+        if (metaFlexRow) {
+          metaFlexRow.style.display = 'flex';
+          metaFlexRow.style.flexWrap = 'wrap';
+          metaFlexRow.style.alignItems = 'center';
+          metaFlexRow.style.columnGap = '12px';
+          metaFlexRow.style.rowGap = '4px';
+          subLine.style.cssText = 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:2px;';
+          if (subLine.parentElement !== metaFlexRow) {
+            metaFlexRow.appendChild(subLine);
+          }
+        } else {
+          subLine.style.cssText = 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px;';
+          if (subLine.parentElement !== infoCol) {
+            infoCol.appendChild(subLine);
+          }
+        }
+      }
+
+      let rightSlot = headerRow.querySelector('.physiko-chapter-right');
+      if (!rightSlot) {
+        rightSlot = document.createElement('div');
+        rightSlot.className = 'physiko-chapter-right';
+        headerRow.appendChild(rightSlot);
+      }
+
+      rightSlot.style.cssText = `
+        margin-left: auto;
+        width: ${BAR_WIDTH_PX}px;
+        min-width: ${BAR_WIDTH_PX}px;
+        max-width: ${BAR_WIDTH_PX}px;
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        justify-content: center;
+        gap: 6px;
+        flex-shrink: 0;
+      `;
+
+      const pct = expectedTotal > 0 ? Math.round((st.completed / expectedTotal) * 100) : 0;
+      const lecCol = `${String(st.completed).padStart(2, '0')}/${String(expectedTotal).padStart(2, '0')} lec`;
+      const durCol = allDurationsKnown
+        ? `${formatCompactDuration(st.doneSec)} / ${formatCompactDuration(st.totalSec)}`
+        : `${String(st.timedCount).padStart(2, '0')}/${String(expectedTotal).padStart(2, '0')} timed`;
+      const pctCol = `${String(pct).padStart(3, ' ')}%`.replace(/ /g, '&nbsp;');
+
+      rightSlot.innerHTML = `
+        <div style="display:grid;grid-template-columns:62px 12px 1fr 12px 38px;align-items:center;font-size:${metricFontSize};line-height:1.25;font-weight:500;color:${textColor};white-space:nowrap;font-variant-numeric:tabular-nums;">
+          <span style="text-align:left;">${lecCol}</span>
+          <span style="text-align:center;color:${dotColor};">·</span>
+          <span style="text-align:center;" title="${allDurationsKnown ? 'Complete chapter duration' : 'Open remaining lectures to fetch full chapter duration'}">${durCol}</span>
+          <span style="text-align:center;color:${dotColor};">·</span>
+          <span style="text-align:right;font-weight:600;color:${primaryColor};">${pctCol}</span>
+        </div>
+        <div style="width:100%;height:7px;border-radius:9999px;background-color:${trackColor};overflow:hidden;">
+          <div style="width:${pct}%;height:100%;border-radius:9999px;background-color:${primaryColor};transition:width 0.25s ease;"></div>
+        </div>
+      `;
+    });
+  };
+
+  // =========================================================================
+  // 4. SIDEBAR BATCH COMPARISON (2025-26 vs 2026-27)
+  // =========================================================================
+  const buildComparisonPairs = (store) => {
+    const subjectsMap = { ...(store.subjects || {}) };
+
+    const allIds = new Set([
+      ...Object.keys(subjectsMap),
+      ...Object.values(store.lectures || {}).map((l) => l.subjectId),
+      ...Object.values(store.chapterTotals || {}).map((c) => c.subjectId)
+    ]);
+
+    allIds.forEach((sid) => {
+      if (!sid || sid === 'default-subject') return;
+      if (!subjectsMap[sid]) {
+        const sampleLec = Object.values(store.lectures || {}).find((l) => l.subjectId === sid);
+        let inferredTitle = sid;
+        if (sampleLec?.recordingsUrl) {
+          try {
+            const u = new URL(sampleLec.recordingsUrl);
+            inferredTitle = u.searchParams.get('subject') || sid;
+          } catch (_) {}
+        }
+        const meta = parseSubjectMeta(inferredTitle);
+        subjectsMap[sid] = {
+          subjectId: sid,
+          title: meta.title,
+          baseTitle: meta.baseTitle,
+          baseKey: meta.baseKey,
+          batchYear: meta.batchYear,
+          category: null,
+          url: null
+        };
+      }
+    });
+
+    const chapterStatsBySubject = new Map();
+    const ensureChap = (sid, chKey, chName) => {
+      if (!chapterStatsBySubject.has(sid)) chapterStatsBySubject.set(sid, new Map());
+      const m = chapterStatsBySubject.get(sid);
+      if (!m.has(chKey)) {
+        m.set(chKey, {
+          chapterKey: chKey,
+          chapterName: chName || chKey,
+          lecCount: 0,
+          totalSec: 0,
+          timedCount: 0
+        });
+      }
+      return m.get(chKey);
+    };
+
+    Object.values(store.chapterTotals || {}).forEach((ct) => {
+      if (!ct?.subjectId || !ct?.chapterKey) return;
+      const entry = ensureChap(ct.subjectId, ct.chapterKey, ct.chapterName);
+      entry.lecCount = Math.max(entry.lecCount, Number(ct.domCount) || 0);
+      if (ct.chapterName) entry.chapterName = ct.chapterName;
+    });
+
+    const seenCounts = new Map();
+    Object.values(store.lectures || {}).forEach((lec) => {
+      if (!lec?.subjectId || !lec?.chapterKey) return;
+      const entry = ensureChap(lec.subjectId, lec.chapterKey, lec.chapterName);
+      if (lec.chapterName) entry.chapterName = lec.chapterName;
+
+      const sk = `${lec.subjectId}::${lec.chapterKey}`;
+      seenCounts.set(sk, (seenCounts.get(sk) || 0) + 1);
+      entry.lecCount = Math.max(entry.lecCount, seenCounts.get(sk));
+
+      if (typeof lec.seconds === 'number' && lec.seconds > 0) {
+        entry.totalSec += lec.seconds;
+        entry.timedCount += 1;
+      }
+    });
+
+    const groups = new Map();
+    Object.values(subjectsMap).forEach((sub) => {
+      if (!chapterStatsBySubject.has(sub.subjectId) && !sub.batchYear) return;
+      const key = sub.baseKey || normalizeKey(sub.title);
+      if (!groups.has(key)) {
+        groups.set(key, {
+          baseKey: key,
+          baseTitle: sub.baseTitle || sub.title,
+          category: sub.category || null,
+          oldSub: null,
+          currSub: null
+        });
+      }
+      const g = groups.get(key);
+      if (sub.category && !g.category) g.category = sub.category;
+      if (sub.batchYear === '25-26') {
+        g.oldSub = sub;
+      } else if (sub.batchYear === '26-27') {
+        g.currSub = sub;
+      } else if (!g.currSub) {
+        g.currSub = sub;
+      } else if (!g.oldSub) {
+        g.oldSub = sub;
+      }
+    });
+
+    const pairs = [];
+    groups.forEach((g) => {
+      const oldMap = g.oldSub ? (chapterStatsBySubject.get(g.oldSub.subjectId) || new Map()) : new Map();
+      const currMap = g.currSub ? (chapterStatsBySubject.get(g.currSub.subjectId) || new Map()) : new Map();
+      if (oldMap.size === 0 && currMap.size === 0) return;
+
+      const commonKeys = [];
+      const currOnlyKeys = [];
+      const oldOnlyKeys = [];
+
+      currMap.forEach((_, k) => {
+        if (oldMap.has(k)) commonKeys.push(k);
+        else currOnlyKeys.push(k);
+      });
+      oldMap.forEach((_, k) => {
+        if (!currMap.has(k)) oldOnlyKeys.push(k);
+      });
+
+      const orderedKeys = [...commonKeys, ...currOnlyKeys, ...oldOnlyKeys];
+      const rows = orderedKeys.map((k) => {
+        const o = oldMap.get(k) || null;
+        const c = currMap.get(k) || null;
+        return {
+          chapterKey: k,
+          chapterName: (c?.chapterName || o?.chapterName || k),
+          isCommon: Boolean(o && c),
+          old: o,
+          curr: c
+        };
+      });
+
+      pairs.push({
+        ...g,
+        commonCount: commonKeys.length,
+        rows
+      });
+    });
+
+    return pairs;
+  };
+
+  // Search a chapter name across every tracked subject/teacher (25-26 and 26-27)
+  // and return a flat, comparison-ready list of matching entries.
+  const buildChapterSearchMatches = (store, rawQuery) => {
+    const q = normalizeKey(rawQuery);
+    if (!q) return [];
+
+    const subjectsMap = { ...(store.subjects || {}) };
+    const allIds = new Set([
+      ...Object.keys(subjectsMap),
+      ...Object.values(store.lectures || {}).map((l) => l.subjectId),
+      ...Object.values(store.chapterTotals || {}).map((c) => c.subjectId)
+    ]);
+
+    allIds.forEach((sid) => {
+      if (!sid || sid === 'default-subject') return;
+      if (!subjectsMap[sid]) {
+        const sampleLec = Object.values(store.lectures || {}).find((l) => l.subjectId === sid);
+        let inferredTitle = sid;
+        if (sampleLec?.recordingsUrl) {
+          try {
+            const u = new URL(sampleLec.recordingsUrl);
+            inferredTitle = u.searchParams.get('subject') || sid;
+          } catch (_) {}
+        }
+        const meta = parseSubjectMeta(inferredTitle);
+        subjectsMap[sid] = {
+          subjectId: sid,
+          title: meta.title,
+          baseTitle: meta.baseTitle,
+          baseKey: meta.baseKey,
+          batchYear: meta.batchYear,
+          category: null,
+          url: null
+        };
+      }
+    });
+
+    const statsBySubjectChapter = new Map();
+    const ensureEntry = (sid, chKey, chName) => {
+      const k = `${sid}::${chKey}`;
+      if (!statsBySubjectChapter.has(k)) {
+        statsBySubjectChapter.set(k, {
+          subjectId: sid,
+          chapterKey: chKey,
+          chapterName: chName || chKey,
+          lecCount: 0,
+          totalSec: 0,
+          timedCount: 0
+        });
+      }
+      return statsBySubjectChapter.get(k);
+    };
+
+    Object.values(store.chapterTotals || {}).forEach((ct) => {
+      if (!ct?.subjectId || !ct?.chapterKey) return;
+      const entry = ensureEntry(ct.subjectId, ct.chapterKey, ct.chapterName);
+      entry.lecCount = Math.max(entry.lecCount, Number(ct.domCount) || 0);
+      if (ct.chapterName) entry.chapterName = ct.chapterName;
+    });
+
+    const seenCounts = new Map();
+    Object.values(store.lectures || {}).forEach((lec) => {
+      if (!lec?.subjectId || !lec?.chapterKey) return;
+      const entry = ensureEntry(lec.subjectId, lec.chapterKey, lec.chapterName);
+      if (lec.chapterName) entry.chapterName = lec.chapterName;
+
+      const sk = `${lec.subjectId}::${lec.chapterKey}`;
+      seenCounts.set(sk, (seenCounts.get(sk) || 0) + 1);
+      entry.lecCount = Math.max(entry.lecCount, seenCounts.get(sk));
+
+      if (typeof lec.seconds === 'number' && lec.seconds > 0) {
+        entry.totalSec += lec.seconds;
+        entry.timedCount += 1;
+      }
+    });
+
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const matches = [];
+
+    statsBySubjectChapter.forEach((item) => {
+      const chapNorm = normalizeKey(item.chapterName);
+      const matchesAllTokens = tokens.every((tok) => chapNorm.includes(tok));
+      if (!matchesAllTokens) return;
+
+      const sub = subjectsMap[item.subjectId] || {
+        subjectId: item.subjectId,
+        title: item.subjectId,
+        baseTitle: item.subjectId,
+        batchYear: null
+      };
+
+      const isExact = chapNorm === q;
+      const isPrefix = chapNorm.startsWith(q);
+      const rank = isExact ? 0 : (isPrefix ? 1 : 2);
+
+      matches.push({
+        ...item,
+        subjectTitle: sub.title || sub.baseTitle || item.subjectId,
+        baseTitle: sub.baseTitle || sub.title || item.subjectId,
+        batchYear: sub.batchYear || 'Batch',
+        rank
+      });
+    });
+
+    matches.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      const byChap = a.chapterName.localeCompare(b.chapterName);
+      if (byChap !== 0) return byChap;
+      const bySub = a.subjectTitle.localeCompare(b.subjectTitle);
+      if (bySub !== 0) return bySub;
+      return String(a.batchYear).localeCompare(String(b.batchYear));
+    });
+
+    return matches;
+  };
+
+  const renderChapterSearchResultsHtml = (store, primary) => {
+    const trimmed = chapterSearchQuery.trim();
+    if (!trimmed) return '';
+
+    const matches = buildChapterSearchMatches(store, trimmed);
+    const formatSearchMetric = (item) => {
+      const lecStr = `${item.lecCount} lec`;
+      const durStr = item.totalSec > 0
+        ? (item.timedCount < item.lecCount
+            ? `${formatCompactDuration(item.totalSec)} <span style="font-size:11px;color:#6b7280;font-weight:400;">(${item.timedCount}/${item.lecCount})</span>`
+            : formatCompactDuration(item.totalSec))
+        : (item.lecCount > 0 ? `<span style="color:#6b7280;font-weight:400;">0/${item.lecCount} timed</span>` : '0m');
+
+      return `
+        <div style="display:inline-flex;align-items:baseline;justify-content:flex-end;gap:8px;font-variant-numeric:tabular-nums;">
+          <span style="font-size:12.5px;color:#4b5563;font-weight:500;">${lecStr}</span>
+          <span style="color:#d1d5db;">|</span>
+          <span style="font-size:13.5px;font-weight:700;color:${primary};min-width:54px;text-align:right;">${durStr}</span>
+        </div>
+      `;
+    };
+
+    if (matches.length === 0) {
+      return `
+        <div style="border:1px solid #e5e7eb;border-radius:12px;background:#fff;padding:18px 20px;color:#6b7280;font-size:13px;">
+          No tracked chapter matching "<strong>${escapeHtml(trimmed)}</strong>" found across any subject yet.
+        </div>
+      `;
+    }
+
+    const totalSearchSec = matches.reduce((acc, m) => acc + (m.totalSec || 0), 0);
+    const totalSearchLec = matches.reduce((acc, m) => acc + (m.lecCount || 0), 0);
+
+    const rowsHtml = matches.map((m, idx) => {
+      const is26 = m.batchYear === '26-27';
+      const batchBadge = `
+        <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700;background:${is26 ? toRgba(primary, 0.1) : '#f3f4f6'};color:${is26 ? primary : '#374151'};border:1px solid ${is26 ? toRgba(primary, 0.25) : '#e5e7eb'};">
+          ${escapeHtml(m.batchYear)}
+        </span>
+      `;
+
+      return `
+        <tr class="physiko-comp-row" style="border-top:1px solid #f1f5f9;background:#ffffff;transition:background-color 0.15s ease;">
+          <td style="padding:11px 14px;color:#9ca3af;font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
+          <td style="padding:11px 14px;font-weight:600;color:#111827;font-size:13.5px;">${escapeHtml(m.chapterName)}</td>
+          <td style="padding:11px 14px;color:#1f2937;font-size:13px;font-weight:500;">${escapeHtml(m.subjectTitle)}</td>
+          <td style="padding:11px 12px;text-align:center;white-space:nowrap;">${batchBadge}</td>
+          <td style="padding:11px 16px;text-align:right;white-space:nowrap;">${formatSearchMetric(m)}</td>
+        </tr>
+      `;
+    }).join('');
+
+    return `
+      <div id="physiko-chapter-search-card" style="border:1px solid ${toRgba(primary, 0.28)};border-radius:12px;background:#fff;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.04);">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:${toRgba(primary, 0.05)};border-bottom:1px solid #e5e7eb;">
+          <div>
+            <div style="font-size:15px;font-weight:700;color:#111827;">Chapter Search: "${escapeHtml(trimmed)}"</div>
+            <div style="font-size:12px;color:#6b7280;margin-top:2px;">
+              Found in ${matches.length} subject/batch entry${matches.length === 1 ? '' : ' entries'} across all teachers
+            </div>
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:8px;padding:4px 10px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;font-size:12px;font-weight:600;color:#374151;font-variant-numeric:tabular-nums;">
+            <span>${totalSearchLec} total lec</span>
+            <span style="color:#d1d5db;">·</span>
+            <span style="color:${primary};">${formatCompactDuration(totalSearchSec)} combined</span>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;font-size:13px;text-align:left;">
+            <thead>
+              <tr style="background:#f8fafc;color:#4b5563;border-bottom:1px solid #e5e7eb;">
+                <th style="padding:10px 14px;width:44px;text-align:center;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">#</th>
+                <th style="padding:10px 14px;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Matched Chapter</th>
+                <th style="padding:10px 14px;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Teacher / Subject</th>
+                <th style="padding:10px 12px;text-align:center;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Batch</th>
+                <th style="padding:10px 16px;text-align:right;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Lectures &amp; Total Length</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsHtml}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  };
+
+  const renderComparisonView = (force = false) => {
+    const mainEl = document.querySelector('main');
+    if (!mainEl) return;
+
+    // Never clobber the active search input while the user is typing into it
+    const activeEl = document.activeElement;
+    if (!force && activeEl && activeEl.id === 'pt-chapter-search-input') {
+      return;
+    }
+
+    mainEl.dataset.physikoComparisonOpen = '1';
+    const store = loadStore();
+    const primary = getPrimaryColor();
+    const pairs = buildComparisonPairs(store);
+
+    if (pairs.length > 0 && openAccordions.size === 0) {
+      openAccordions.add(pairs[0].baseKey);
+    }
+
+    [...mainEl.children].forEach((child) => {
+      if (child.id !== 'physiko-comparison-view') {
+        if (child.style.display !== 'none') {
+          child.dataset.physikoPrevDisplay = child.style.display || '';
+        }
+        child.style.display = 'none';
+      }
+    });
+
+    let view = document.getElementById('physiko-comparison-view');
+    if (!view) {
+      view = document.createElement('div');
+      view.id = 'physiko-comparison-view';
+      view.style.cssText = 'display:flex;flex-direction:column;gap:16px;width:100%;';
+      mainEl.appendChild(view);
+    }
+    view.style.display = 'flex';
+
+    const formatCell = (stat) => {
+      if (!stat) {
+        return `<span style="color:#9ca3af;font-weight:400;">—</span>`;
+      }
+      const lecStr = `${stat.lecCount} lec`;
+      const durStr = stat.totalSec > 0
+        ? (stat.timedCount < stat.lecCount
+            ? `${formatCompactDuration(stat.totalSec)} <span style="font-size:11px;color:#6b7280;font-weight:400;">(${stat.timedCount}/${stat.lecCount})</span>`
+            : formatCompactDuration(stat.totalSec))
+        : (stat.lecCount > 0 ? `<span style="color:#6b7280;font-weight:400;">0/${stat.lecCount} timed</span>` : '0m');
+      return `
+        <div style="display:inline-flex;align-items:baseline;justify-content:flex-end;gap:8px;">
+          <span style="font-size:12.5px;color:#4b5563;font-weight:500;">${lecStr}</span>
+          <span style="color:#d1d5db;">|</span>
+          <span style="font-size:13px;font-weight:700;color:${primary};min-width:52px;text-align:right;">${durStr}</span>
+        </div>
+      `;
+    };
+
+    const formatDeltaCell = (oldStat, currStat) => {
+      if (!oldStat || !currStat) {
+        return `<span style="color:#9ca3af;font-size:12px;">—</span>`;
+      }
+      const dLec = currStat.lecCount - oldStat.lecCount;
+      const dSec = currStat.totalSec - oldStat.totalSec;
+      const lecPart = dLec === 0 ? '0 lec' : `${dLec > 0 ? '+' : ''}${dLec} lec`;
+      const durPart = (oldStat.totalSec > 0 || currStat.totalSec > 0) ? formatSignedDurationDelta(dSec) : '0m';
+      const isShorter = dSec < 0 || (dSec === 0 && dLec < 0);
+      const isLonger = dSec > 0 || (dSec === 0 && dLec > 0);
+      const bg = isShorter ? '#ecfdf5' : isLonger ? '#fffbeb' : '#f3f4f6';
+      const fg = isShorter ? '#047857' : isLonger ? '#b45309' : '#4b5563';
+      const border = isShorter ? '#a7f3d0' : isLonger ? '#fde68a' : '#e5e7eb';
+
+      return `
+        <span style="display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:9999px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;background:${bg};color:${fg};border:1px solid ${border};">
+          <span>${lecPart}</span>
+          <span style="opacity:0.45;">·</span>
+          <span>${durPart}</span>
+        </span>
+      `;
+    };
+
+    const cardsHtml = pairs.length === 0
+      ? `
+        <div style="padding:28px;border-radius:12px;border:1px solid #e5e7eb;background:#fff;color:#4b5563;font-size:13.5px;line-height:1.6;">
+          No course comparison data recorded yet. Visit any <strong>25-26</strong> and <strong>26-27</strong> subject pages to populate chapter counts and lecture durations.
+        </div>
+      `
+      : pairs.map((pair) => {
+          const isOpen = openAccordions.has(pair.baseKey);
+          const oldLabel = pair.oldSub?.title || `${pair.baseTitle} (25-26)`;
+          const currLabel = pair.currSub?.title || `${pair.baseTitle} (26-27)`;
+
+          let sumOldLec = 0;
+          let sumOldSec = 0;
+          let sumCurrLec = 0;
+          let sumCurrSec = 0;
+          let commonOldLec = 0;
+          let commonOldSec = 0;
+          let commonCurrLec = 0;
+          let commonCurrSec = 0;
+
+          pair.rows.forEach((r) => {
+            if (r.old) {
+              sumOldLec += r.old.lecCount;
+              sumOldSec += r.old.totalSec;
+            }
+            if (r.curr) {
+              sumCurrLec += r.curr.lecCount;
+              sumCurrSec += r.curr.totalSec;
+            }
+            if (r.isCommon) {
+              commonOldLec += r.old.lecCount;
+              commonOldSec += r.old.totalSec;
+              commonCurrLec += r.curr.lecCount;
+              commonCurrSec += r.curr.totalSec;
+            }
+          });
+
+          const rowsHtml = pair.rows.map((r, idx) => {
+            const statusDot = r.isCommon
+              ? `<span title="Present in both batches" style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${primary};flex-shrink:0;"></span>`
+              : `<span title="${r.curr ? '26-27 Only' : '25-26 Only'}" style="display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:#f3f4f6;color:#6b7280;flex-shrink:0;">${r.curr ? '26-27' : '25-26'}</span>`;
+
+            return `
+              <tr class="physiko-comp-row" style="border-top:1px solid #f1f5f9;background:${r.isCommon ? '#ffffff' : '#fafbfc'};transition:background-color 0.15s ease;">
+                <td style="padding:11px 14px;color:#9ca3af;font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
+                <td style="padding:11px 14px;font-weight:600;color:#111827;font-size:13.5px;">
+                  <div style="display:flex;align-items:center;gap:9px;">
+                    ${statusDot}
+                    <span>${escapeHtml(r.chapterName)}</span>
+                  </div>
+                </td>
+                <td style="padding:11px 16px;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right;">${formatCell(r.old)}</td>
+                <td style="padding:11px 16px;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right;">${formatCell(r.curr)}</td>
+                <td style="padding:11px 16px;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right;">${formatDeltaCell(r.old, r.curr)}</td>
+              </tr>
+            `;
+          }).join('');
+
+          return `
+            <div class="physiko-comp-card" data-base-key="${escapeHtml(pair.baseKey)}" style="border:1px solid #e5e7eb;border-radius:12px;background:#fff;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.03);">
+              <button type="button" class="physiko-comp-toggle" data-base-key="${escapeHtml(pair.baseKey)}" style="width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding:15px 18px;background:${isOpen ? '#f8fafc' : '#ffffff'};border:none;cursor:pointer;text-align:left;transition:background-color 0.15s ease;">
+                <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+                  <span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:${toRgba(primary, 0.1)};color:${primary};font-weight:700;font-size:12px;flex-shrink:0;">
+                    ${isOpen ? '▾' : '▸'}
+                  </span>
+                  <div style="min-width:0;">
+                    <div style="font-size:15.5px;font-weight:700;color:#111827;letter-spacing:-0.01em;">${escapeHtml(pair.baseTitle)}</div>
+                    <div style="font-size:12px;color:#6b7280;margin-top:2px;">
+                      ${pair.commonCount} common chapter${pair.commonCount === 1 ? '' : 's'} · ${pair.rows.length} total tracked
+                    </div>
+                  </div>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;font-variant-numeric:tabular-nums;">
+                  <span style="padding:4px 10px;border-radius:9999px;background:#f3f4f6;color:#374151;border:1px solid #e5e7eb;font-weight:600;">
+                    25–26: ${sumOldLec} lec · ${formatCompactDuration(sumOldSec)}
+                  </span>
+                  <span style="padding:4px 10px;border-radius:9999px;background:${toRgba(primary, 0.1)};color:${primary};border:1px solid ${toRgba(primary, 0.25)};font-weight:600;">
+                    26–27: ${sumCurrLec} lec · ${formatCompactDuration(sumCurrSec)}
+                  </span>
+                </div>
+              </button>
+
+              <div style="display:${isOpen ? 'block' : 'none'};overflow-x:auto;border-top:1px solid #e5e7eb;">
+                <table style="width:100%;border-collapse:collapse;font-size:13px;text-align:left;">
+                  <thead>
+                    <tr style="background:#f8fafc;color:#4b5563;border-bottom:1px solid #e5e7eb;">
+                      <th style="padding:11px 14px;width:44px;text-align:center;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">#</th>
+                      <th style="padding:11px 14px;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
+                        <div>Chapter</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:#9ca3af;margin-top:2px;">Common chapters pinned first</div>
+                      </th>
+                      <th style="padding:11px 16px;text-align:right;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
+                        <div>2025–26 Batch</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:#6b7280;margin-top:2px;">${escapeHtml(oldLabel)}</div>
+                      </th>
+                      <th style="padding:11px 16px;text-align:right;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
+                        <div>2026–27 Batch</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:${primary};margin-top:2px;">${escapeHtml(currLabel)}</div>
+                      </th>
+                      <th style="padding:11px 16px;text-align:right;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
+                        <div>Difference</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:#9ca3af;margin-top:2px;">26–27 vs 25–26</div>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${rowsHtml}
+                  </tbody>
+                  <tfoot>
+                    ${pair.commonCount > 0 ? `
+                    <tr style="border-top:2px solid #e5e7eb;background:${toRgba(primary, 0.05)};font-weight:600;font-variant-numeric:tabular-nums;">
+                      <td style="padding:11px 14px;"></td>
+                      <td style="padding:11px 14px;color:${primary};font-size:13px;">Common Chapters Subtotal (${pair.commonCount})</td>
+                      <td style="padding:11px 16px;text-align:right;">${formatCell({ lecCount: commonOldLec, totalSec: commonOldSec, timedCount: commonOldLec })}</td>
+                      <td style="padding:11px 16px;text-align:right;">${formatCell({ lecCount: commonCurrLec, totalSec: commonCurrSec, timedCount: commonCurrLec })}</td>
+                      <td style="padding:11px 16px;text-align:right;">${formatDeltaCell({ lecCount: commonOldLec, totalSec: commonOldSec }, { lecCount: commonCurrLec, totalSec: commonCurrSec })}</td>
+                    </tr>` : ''}
+                    <tr style="border-top:1px solid #e5e7eb;background:#f8fafc;font-weight:700;font-variant-numeric:tabular-nums;">
+                      <td style="padding:12px 14px;"></td>
+                      <td style="padding:12px 14px;color:#111827;font-size:13.5px;">All Tracked Chapters Total</td>
+                      <td style="padding:12px 16px;text-align:right;">${formatCell({ lecCount: sumOldLec, totalSec: sumOldSec, timedCount: sumOldLec })}</td>
+                      <td style="padding:12px 16px;text-align:right;">${formatCell({ lecCount: sumCurrLec, totalSec: sumCurrSec, timedCount: sumCurrLec })}</td>
+                      <td style="padding:12px 16px;text-align:right;">${formatDeltaCell({ lecCount: sumOldLec, totalSec: sumOldSec }, { lecCount: sumCurrLec, totalSec: sumCurrSec })}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+    view.innerHTML = `
+      <style>
+        #physiko-comparison-view .physiko-comp-row:hover {
+          background-color: #f8fafc !important;
+        }
+        #physiko-comparison-view .physiko-comp-toggle:hover {
+          background-color: #f1f5f9 !important;
+        }
+      </style>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:4px;width:100%;">
+        <div>
+          <h1 style="margin:0;font-size:21px;font-weight:700;color:#111827;letter-spacing:-0.01em;">Batch Comparison (2025–26 vs 2026–27)</h1>
+          <div style="font-size:13px;color:#6b7280;margin-top:3px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+            <span>Side-by-side lecture count &amp; duration comparison</span>
+            <span style="color:#d1d5db;">•</span>
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${primary};"></span> Common chapter</span>
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          ${pairs.length > 0 ? `
+            <button type="button" id="pt-comp-expand-all" style="padding:6px 12px;border-radius:7px;border:1px solid #d1d5db;background:#fff;color:#374151;font-size:12px;font-weight:600;cursor:pointer;">Expand All</button>
+            <button type="button" id="pt-comp-collapse-all" style="padding:6px 12px;border-radius:7px;border:1px solid #d1d5db;background:#fff;color:#374151;font-size:12px;font-weight:600;cursor:pointer;">Collapse All</button>
+          ` : ''}
+          <button type="button" id="pt-comp-close" style="padding:6px 12px;border-radius:7px;border:1px solid ${toRgba(primary, 0.3)};background:${toRgba(primary, 0.1)};color:${primary};font-size:12px;font-weight:600;cursor:pointer;">Back to Portal</button>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:10px;border:1px solid #d1d5db;background:#fff;width:100%;box-sizing:border-box;">
+        <svg viewBox="64 64 896 896" width="15" height="15" fill="#9ca3af" aria-hidden="true" style="flex-shrink:0;">
+          <path d="M909.6 854.5L649.9 594.8C690.2 542.7 712 479 712 412c0-80.2-31.3-155.4-87.9-212.1-56.6-56.7-132-87.9-212.1-87.9s-155.5 31.3-212.1 87.9C143.2 256.5 112 331.8 112 412c0 80.1 31.3 155.5 87.9 212.1C256.5 680.8 331.8 712 412 712c67 0 130.6-21.8 182.7-62l259.7 259.6a8.2 8.2 0 0011.6 0l43.6-43.5a8.2 8.2 0 000-11.6zM570.4 570.4C528 612.7 471.8 636 412 636s-116-23.3-158.4-65.6C211.3 528 188 471.8 188 412s23.3-116.1 65.6-158.4C296 211.3 352.2 188 412 188s116.1 23.2 158.4 65.6S636 352.2 636 412s-23.3 116.1-65.6 158.4z"></path>
+        </svg>
+        <input
+          type="text"
+          id="pt-chapter-search-input"
+          value="${escapeHtml(chapterSearchDraft)}"
+          placeholder="Search any chapter across all teachers & batches (e.g., Conic Sections) and press Enter..."
+          style="flex:1;width:100%;min-width:240px;border:none;outline:none;font-size:13.5px;color:#111827;background:transparent;"
+        />
+        <button type="button" id="pt-chapter-search-submit" style="padding:6px 14px;border-radius:7px;border:1px solid ${primary};background:${primary};color:#fff;font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Search</button>
+        <button type="button" id="pt-chapter-search-clear" style="display:${(chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none'};padding:6px 11px;border-radius:7px;border:1px solid #e5e7eb;background:#f9fafb;color:#4b5563;font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Clear</button>
+      </div>
+
+      <div id="physiko-search-results-container" style="width:100%;">
+        ${renderChapterSearchResultsHtml(store, primary)}
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:14px;width:100%;">
+        ${cardsHtml}
+      </div>
+    `;
+
+    const executeChapterSearch = () => {
+      const inputEl = document.getElementById('pt-chapter-search-input');
+      chapterSearchDraft = inputEl ? inputEl.value : chapterSearchDraft;
+      chapterSearchQuery = chapterSearchDraft.trim();
+      renderComparisonView(true);
+      const refocused = document.getElementById('pt-chapter-search-input');
+      if (refocused) {
+        refocused.focus();
+        refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+      }
+    };
+
+    const searchInput = document.getElementById('pt-chapter-search-input');
+    if (searchInput) {
+      searchInput.oninput = (e) => {
+        chapterSearchDraft = e.target.value || '';
+        const clearBtn = document.getElementById('pt-chapter-search-clear');
+        if (clearBtn) {
+          clearBtn.style.display = (chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none';
+        }
+      };
+      searchInput.onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          executeChapterSearch();
+        }
+      };
+    }
+
+    const submitSearchBtn = document.getElementById('pt-chapter-search-submit');
+    if (submitSearchBtn) {
+      submitSearchBtn.onclick = () => executeChapterSearch();
+    }
+
+    const clearSearchBtn = document.getElementById('pt-chapter-search-clear');
+    if (clearSearchBtn) {
+      clearSearchBtn.onclick = () => {
+        chapterSearchDraft = '';
+        chapterSearchQuery = '';
+        renderComparisonView(true);
+        setTimeout(() => document.getElementById('pt-chapter-search-input')?.focus(), 0);
+      };
+    }
+
+    view.querySelectorAll('.physiko-comp-toggle').forEach((btn) => {
+      btn.onclick = () => {
+        const k = btn.getAttribute('data-base-key');
+        if (openAccordions.has(k)) openAccordions.delete(k);
+        else openAccordions.add(k);
+        renderComparisonView();
+      };
+    });
+
+    const expAll = document.getElementById('pt-comp-expand-all');
+    if (expAll) {
+      expAll.onclick = () => {
+        pairs.forEach((p) => openAccordions.add(p.baseKey));
+        renderComparisonView();
+      };
+    }
+
+    const colAll = document.getElementById('pt-comp-collapse-all');
+    if (colAll) {
+      colAll.onclick = () => {
+        openAccordions.clear();
+        renderComparisonView();
+      };
+    }
+
+    const closeBtn = document.getElementById('pt-comp-close');
+    if (closeBtn) {
+      closeBtn.onclick = () => closeComparisonView();
+    }
+  };
+
+  const closeComparisonView = () => {
+    if (!comparisonViewOpen) return;
+    comparisonViewOpen = false;
+    const view = document.getElementById('physiko-comparison-view');
+    if (view) view.style.display = 'none';
+
+    const mainEl = document.querySelector('main');
+    if (mainEl) {
+      delete mainEl.dataset.physikoComparisonOpen;
+      [...mainEl.children].forEach((child) => {
+        if (child.id !== 'physiko-comparison-view') {
+          child.style.display = child.dataset.physikoPrevDisplay || '';
+        }
+      });
+    }
+
+    const navItem = document.getElementById('physiko-sidebar-compare-item');
+    if (navItem) {
+      navItem.classList.remove('ant-menu-item-selected');
+    }
+    run();
+  };
+
+  const openComparisonView = () => {
+    comparisonViewOpen = true;
+    const navItem = document.getElementById('physiko-sidebar-compare-item');
+    if (navItem) {
+      navItem.classList.add('ant-menu-item-selected');
+    }
+    renderComparisonView();
+  };
+
+  const ensureSidebarComparisonItem = () => {
+    const sidebarMenu = document.querySelector('aside .ant-menu, .ant-layout-sider .ant-menu');
+    if (!sidebarMenu) return;
+
+    if (!sidebarMenu.dataset.physikoBound) {
+      sidebarMenu.dataset.physikoBound = '1';
+      sidebarMenu.addEventListener('click', (e) => {
+        const clickedItem = e.target.closest('.ant-menu-item');
+        if (clickedItem && clickedItem.id !== 'physiko-sidebar-compare-item' && comparisonViewOpen) {
+          closeComparisonView();
+        }
+      });
+    }
+
+    let item = document.getElementById('physiko-sidebar-compare-item');
+    if (!item) {
+      item = document.createElement('li');
+      item.id = 'physiko-sidebar-compare-item';
+      item.className = 'ant-menu-item';
+      item.setAttribute('role', 'menuitem');
+      item.tabIndex = 0;
+      item.style.cssText = 'display:flex;align-items:center;gap:10px;cursor:pointer;';
+      item.innerHTML = `
+        <span role="img" aria-label="bar-chart" class="anticon anticon-bar-chart ant-menu-item-icon">
+          <svg viewBox="64 64 896 896" focusable="false" data-icon="bar-chart" width="1em" height="1em" fill="currentColor" aria-hidden="true">
+            <path d="M888 792H200V168c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v688c0 4.4 3.6 8 8 8h752c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm-600-80h56c4.4 0 8-3.6 8-8V560c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v144c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V384c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v320c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V462c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v242c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V304c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v400c0 4.4 3.6 8 8 8z"></path>
+          </svg>
+        </span>
+        <span class="ant-menu-title-content">Batch Comparison</span>
+      `;
+      item.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (comparisonViewOpen) closeComparisonView();
+        else openComparisonView();
+      });
+      sidebarMenu.appendChild(item);
+    }
+
+    if (comparisonViewOpen) {
+      item.classList.add('ant-menu-item-selected');
+    } else {
+      item.classList.remove('ant-menu-item-selected');
+    }
+  };
+
+  // =========================================================================
+  // 4.5 FIREBASE SHARED DATABASE SYNC (fully automatic, no setup)
+  // =========================================================================
+  // A crowd-sourced cache of lecture durations, chapter lecture counts and subject
+  // names. Personal data (completed checkboxes, URLs, YouTube IDs) is never uploaded
+  // and the database rules reject it anyway. Completed state stays in this browser.
+  const SYNC_PULL_STALE_MS = 5 * 60 * 1000;
+  const SYNC_PULL_INTERVAL_MS = 10 * 60 * 1000;
+  const SYNC_BATCH_SIZE = 40;
+  const MIN_LECTURE_SEC = 30;
+  const MAX_LECTURE_SEC = 36000;
+  const MAX_DOM_COUNT = 500;
+
+  let syncing = false;
+  let syncPending = false;
+  let pushTimer = null;
+  let lastPullAt = 0;
+  let remoteCache = { lectures: {}, chapterTotals: {}, subjects: {} };
+  let syncStatus = { state: 'idle', msg: '' };
+
+  const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const asStr = (v, max = 400) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '');
+
+  // Firebase keys cannot contain . $ # [ ] /  so every key is percent-encoded.
+  const encodeKey = (raw) => encodeURIComponent(String(raw)).replace(/\./g, '%2E');
+
+  const dbRequest = (method, path, body, query = '') => new Promise((resolve, reject) => {
+    const url = `${FIREBASE_DB_URL.replace(/\/+$/, '')}/${path}.json${query}`;
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const parse = (txt) => { try { return txt ? JSON.parse(txt) : null; } catch (_) { return null; } };
+    const httpError = (status) => {
+      const e = new Error(status === 401 || status === 403
+        ? `HTTP ${status} (rejected by database rules)`
+        : `HTTP ${status}`);
+      e.status = status;
+      return e;
+    };
+
+    if (typeof GM_xmlhttpRequest === 'function') {
+      GM_xmlhttpRequest({
+        method, url, data: payload, timeout: 30000,
+        headers: { 'Content-Type': 'application/json' },
+        onload: (r) => (r.status >= 200 && r.status < 300)
+          ? resolve(parse(r.responseText))
+          : reject(httpError(r.status)),
+        onerror: () => reject(new Error('Network error')),
+        ontimeout: () => reject(new Error('Timed out'))
+      });
+    } else {
+      fetch(url, { method, body: payload, headers: { 'Content-Type': 'application/json' } })
+        .then(async (r) => {
+          if (!r.ok) throw httpError(r.status);
+          resolve(parse(await r.text()));
+        })
+        .catch(reject);
+    }
+  });
+
+  // Pull remote data into the local store. Local personal fields are never touched.
+  const mergeRemote = (store, snap) => {
+    let changed = false;
+
+    Object.values(snap.lectures).forEach((r) => {
+      if (!isObj(r)) return;
+      const subjectId = asStr(r.subjectId, 200);
+      const chapterKey = asStr(r.chapterKey);
+      const title = asStr(r.title);
+      if (!subjectId || !chapterKey || !title) return;
+      const titleKey = normalizeKey(title);
+      const id = `${subjectId}::${chapterKey}::${titleKey}`;
+      if (r.id !== id) return;
+      const sec = Number(r.seconds);
+      if (!(sec >= MIN_LECTURE_SEC && sec <= MAX_LECTURE_SEC)) return;
+
+      const cur = store.lectures[id];
+      if (!cur) {
+        store.lectures[id] = {
+          id,
+          subjectId,
+          chapterId: asStr(r.chapterId, 200) || 'unknown-chapter',
+          chapterKey,
+          chapterName: asStr(r.chapterName) || chapterKey,
+          title,
+          titleKey,
+          seconds: Math.round(sec),
+          completed: false,
+          ytId: null,
+          recordingsUrl: null
+        };
+        changed = true;
+      } else if (!(cur.seconds > 0)) {
+        cur.seconds = Math.round(sec);
+        changed = true;
+      }
+    });
+
+    Object.values(snap.chapterTotals).forEach((r) => {
+      if (!isObj(r)) return;
+      const subjectId = asStr(r.subjectId, 200);
+      const chapterKey = asStr(r.chapterKey);
+      const chapterName = asStr(r.chapterName);
+      const dc = Number(r.domCount);
+      if (!subjectId || !chapterKey || !chapterName || !(dc > 0 && dc <= MAX_DOM_COUNT)) return;
+
+      const tk = `${subjectId}::${chapterKey}`;
+      const cur = store.chapterTotals[tk];
+      if (!cur) {
+        store.chapterTotals[tk] = {
+          subjectId,
+          chapterId: asStr(r.chapterId, 200) || 'unknown-chapter',
+          chapterKey,
+          chapterName,
+          domCount: Math.floor(dc)
+        };
+        changed = true;
+      } else if (dc > cur.domCount) {
+        cur.domCount = Math.floor(dc);
+        changed = true;
+      }
+    });
+
+    Object.values(snap.subjects).forEach((r) => {
+      if (!isObj(r)) return;
+      const subjectId = asStr(r.subjectId, 200);
+      const title = asStr(r.title, 200);
+      if (!subjectId || !title) return;
+      const meta = parseSubjectMeta(title);
+      const remoteYear = (r.batchYear === '25-26' || r.batchYear === '26-27') ? r.batchYear : null;
+      const category = asStr(r.category, 200) || null;
+
+      const cur = store.subjects[subjectId];
+      if (!cur) {
+        store.subjects[subjectId] = {
+          subjectId,
+          title: meta.title,
+          baseTitle: meta.baseTitle,
+          baseKey: meta.baseKey,
+          batchYear: remoteYear || meta.batchYear,
+          category,
+          url: null
+        };
+        changed = true;
+      } else {
+        if (!cur.batchYear && (remoteYear || meta.batchYear)) {
+          cur.batchYear = remoteYear || meta.batchYear;
+          changed = true;
+        }
+        if (!cur.category && category) {
+          cur.category = category;
+          changed = true;
+        }
+      }
+    });
+
+    return changed;
+  };
+
+  // Build only the writes the rules will accept, so one denied path can't fail the batch.
+  const buildPushEntries = (store, remote) => {
+    const entries = [];
+
+    Object.values(store.lectures).forEach((lec) => {
+      if (!lec || typeof lec.id !== 'string' || typeof lec.title !== 'string') return;
+      const sec = Number(lec.seconds);
+      if (!(sec >= MIN_LECTURE_SEC && sec <= MAX_LECTURE_SEC)) return;
+      const k = encodeKey(lec.id);
+      if (k.length > 700) return;
+      const r = remote.lectures[k];
+      if (isObj(r) && Number(r.seconds) > 0) return;
+      entries.push([`lectures/${k}`, {
+        id: lec.id,
+        subjectId: lec.subjectId,
+        chapterId: lec.chapterId || 'unknown-chapter',
+        chapterKey: lec.chapterKey,
+        chapterName: lec.chapterName || lec.chapterKey,
+        title: lec.title,
+        titleKey: lec.titleKey,
+        seconds: Math.round(sec)
+      }]);
+    });
+
+    Object.entries(store.chapterTotals).forEach(([tk, ct]) => {
+      if (!ct || typeof ct.subjectId !== 'string' || typeof ct.chapterKey !== 'string' || typeof ct.chapterName !== 'string') return;
+      const dc = Number(ct.domCount);
+      if (!(dc > 0 && dc <= MAX_DOM_COUNT)) return;
+      const k = encodeKey(tk);
+      if (k.length > 700) return;
+      const r = remote.chapterTotals[k];
+      if (isObj(r) && Number(r.domCount) >= dc) return;
+      entries.push([`chapterTotals/${k}`, {
+        subjectId: ct.subjectId,
+        chapterId: ct.chapterId || 'unknown-chapter',
+        chapterKey: ct.chapterKey,
+        chapterName: ct.chapterName,
+        domCount: dc
+      }]);
+    });
+
+    Object.values(store.subjects).forEach((sub) => {
+      if (!sub || typeof sub.subjectId !== 'string' || typeof sub.title !== 'string') return;
+      if (!sub.batchYear || sub.title.length > 200) return;
+      const k = encodeKey(sub.subjectId);
+      if (k.length > 700) return;
+      const r = remote.subjects[k];
+      if (isObj(r) && typeof r.title === 'string') return;
+      const v = {
+        subjectId: sub.subjectId,
+        title: sub.title,
+        baseTitle: sub.baseTitle || sub.title,
+        baseKey: sub.baseKey || normalizeKey(sub.title),
+        batchYear: sub.batchYear
+      };
+      if (sub.category) v.category = sub.category;
+      entries.push([`subjects/${k}`, v]);
+    });
+
+    return entries;
+  };
+
+  // Multi-path PATCH is atomic, so if a chunk is rejected we bisect to isolate the bad entry.
+  const pushEntries = async (entries) => {
+    let pushed = 0;
+    let rejected = 0;
+
+    const remember = (path, value) => {
+      const i = path.indexOf('/');
+      remoteCache[path.slice(0, i)][path.slice(i + 1)] = value;
+    };
+
+    const send = async (chunk) => {
+      if (!chunk.length) return;
+      try {
+        await dbRequest('PATCH', '', Object.fromEntries(chunk), '?print=silent');
+        chunk.forEach(([p, v]) => remember(p, v));
+        pushed += chunk.length;
+      } catch (err) {
+        const denied = [400, 401, 403, 412].includes(err.status);
+        if (!denied) throw err;
+        if (chunk.length === 1) {
+          rejected += 1;
+          remember(chunk[0][0], chunk[0][1]);
+          if (rejected >= 20 && pushed === 0) {
+            throw new Error('Database keeps rejecting writes (check rules)');
+          }
+          return;
+        }
+        const mid = Math.ceil(chunk.length / 2);
+        await send(chunk.slice(0, mid));
+        await send(chunk.slice(mid));
+      }
+    };
+
+    for (let i = 0; i < entries.length; i += SYNC_BATCH_SIZE) {
+      await send(entries.slice(i, i + SYNC_BATCH_SIZE));
+    }
+    return { pushed, rejected };
+  };
+
+  const refreshDoneCheckboxes = (store) => {
+    document.querySelectorAll('.physiko-done-wrap input[type="checkbox"]').forEach((cb) => {
+      const lec = store.lectures[cb.dataset.lectureId];
+      if (lec && cb.checked !== Boolean(lec.completed)) cb.checked = Boolean(lec.completed);
+    });
+  };
+
+  const paintSyncBadge = () => {
+    const el = document.getElementById('physiko-sync-badge');
+    if (!el) return;
+    const map = {
+      idle: ['☁ Sync', '#6b7280'],
+      syncing: ['☁ Syncing…', '#6b7280'],
+      ok: ['☁ Synced', '#047857'],
+      error: ['☁ Sync failed', '#b91c1c']
+    };
+    const [label, color] = map[syncStatus.state] || map.idle;
+    if (el.textContent !== label) el.textContent = label;
+    el.style.color = color;
+    el.title = (syncStatus.msg ? syncStatus.msg + '\n' : '') + 'Click to sync now';
+  };
+
+  const ensureSyncBadge = () => {
+    if (document.getElementById('physiko-sync-badge')) return;
+    const el = document.createElement('div');
+    el.id = 'physiko-sync-badge';
+    el.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;padding:5px 11px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 1px 4px rgba(0,0,0,.12);font-size:12px;font-weight:600;cursor:pointer;user-select:none;';
+    el.addEventListener('click', () => cloudSync(true));
+    document.body.appendChild(el);
+    paintSyncBadge();
+  };
+
+  const cloudSync = async (forcePull = false) => {
+    if (syncing) { syncPending = true; return; }
+    syncing = true;
+    syncStatus = { state: 'syncing', msg: '' };
+    paintSyncBadge();
+
+    try {
+      if (forcePull || !lastPullAt || Date.now() - lastPullAt > SYNC_PULL_STALE_MS) {
+        const remote = await dbRequest('GET', '');
+        remoteCache = {
+          lectures: isObj(remote?.lectures) ? remote.lectures : {},
+          chapterTotals: isObj(remote?.chapterTotals) ? remote.chapterTotals : {},
+          subjects: isObj(remote?.subjects) ? remote.subjects : {}
+        };
+        lastPullAt = Date.now();
+
+        // No awaits between loadStore and the local write, so local changes can't be lost.
+        const store = loadStore();
+        if (mergeRemote(store, remoteCache)) {
+          sanitizeStore(store);
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+          window.dispatchEvent(new CustomEvent('physiko-store-updated'));
+        }
+      }
+
+      const entries = buildPushEntries(loadStore(), remoteCache);
+      const res = await pushEntries(entries);
+      syncStatus = {
+        state: 'ok',
+        msg: `Last synced ${new Date().toLocaleTimeString()} · uploaded ${res.pushed}` +
+          (res.rejected ? ` · ${res.rejected} skipped by rules` : '')
+      };
+    } catch (err) {
+      syncStatus = { state: 'error', msg: String(err?.message || err) };
+    } finally {
+      syncing = false;
+      paintSyncBadge();
+      if (syncPending) { syncPending = false; schedulePush(); }
+    }
+  };
+
+  const schedulePush = () => {
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => cloudSync(false), SYNC_PUSH_DEBOUNCE_MS);
+  };
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Physikomatics: sync now', () => cloudSync(true));
+  }
+
+  setInterval(() => { if (!document.hidden) cloudSync(true); }, SYNC_PULL_INTERVAL_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) cloudSync(false); });
+
+  // =========================================================================
+  // 5. MAIN ENTRY & OBSERVERS
+  // =========================================================================
+  const run = () => {
+    ensureSyncBadge();
+    ensureSidebarComparisonItem();
+    const store = loadStore();
+    const metaChanged = syncSubjectMetadata(store);
+    const listChanged = !comparisonViewOpen && syncRecordingsList(store);
+    const probeChanged = !comparisonViewOpen && probeOpenedLectureEmbeds(store);
+    if (metaChanged || listChanged || probeChanged) {
+      saveStore(store);
+    }
+    if (comparisonViewOpen) {
+      renderComparisonView();
+      return;
+    }
+    renderChapterMetrics(store);
+  };
+
+  setTimeout(() => { run(); cloudSync(true); }, DELAY_INITIAL_RUN_MS);
+
+  const onStoreChanged = () => {
+    const s = loadStore();
+    refreshDoneCheckboxes(s);
+    if (comparisonViewOpen) renderComparisonView();
+    else renderChapterMetrics(s);
+  };
+  window.addEventListener('physiko-store-updated', onStoreChanged);
+  window.addEventListener('storage', (e) => { if (e.key === STORAGE_KEY) onStoreChanged(); });
+
+  const wrapHistory = (name) => {
+    const orig = PAGE.history[name];
+    PAGE.history[name] = function (...args) {
+      const res = orig.apply(this, args);
+      if (comparisonViewOpen) comparisonViewOpen = false;
+      setTimeout(run, DELAY_HISTORY_NAV_MS);
+      return res;
+    };
+  };
+  wrapHistory('pushState');
+  wrapHistory('replaceState');
+  window.addEventListener('popstate', () => {
+    if (comparisonViewOpen) closeComparisonView();
+    setTimeout(run, DELAY_HISTORY_NAV_MS);
+  });
+
+  let timer = null;
+  new MutationObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(run, DELAY_MUTATION_DEBOUNCE_MS);
+  }).observe(document.body, { childList: true, subtree: true });
+})();
