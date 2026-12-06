@@ -3,7 +3,6 @@
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
 // @version      5.2.0
-// @license      MIT
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
 // @updateURL    https://raw.githubusercontent.com/Sp-the-pero/Physikomatics-Portal-Addons/main/pkm_metrics.user.js
