@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.2.1
+// @version      5.2.2
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -36,6 +36,7 @@
 
   let comparisonViewOpen = false;
   const openAccordions = new Set();
+  let hasInitializedDefaultAccordion = false;
   let chapterSearchDraft = '';
   let chapterSearchQuery = '';
 
@@ -560,37 +561,73 @@
   // =========================================================================
   // 2. YOUTUBE DURATION CAPTURE ON OPENED LECTURE PAGES
   // =========================================================================
+  const getOpenedLectureTitleCandidates = () => {
+    const headings = [...document.querySelectorAll('main h1, main h2, main h3, main h4, main h5, main .ant-typography')]
+      .map((el) => normalizeKey(el.textContent || ''))
+      .filter((t) => t && t.length >= 2 && t !== 'recordings' && t !== 'batch');
+    return [...new Set(headings)];
+  };
+
+  const matchOpenedLecture = (lec, subjectId, chapterKey, titleCandidates, ytId = null) => {
+    if (lec.subjectId !== subjectId) return false;
+    if (ytId && lec.ytId && lec.ytId === ytId) return true;
+    if (chapterKey && lec.chapterKey !== chapterKey) return false;
+    if (!titleCandidates.length) return false;
+    return titleCandidates.some(
+      (cand) => lec.titleKey === cand || cand.includes(lec.titleKey) || lec.titleKey.includes(cand)
+    );
+  };
+
   const probeOpenedLectureEmbeds = (store) => {
     const subjectId = getSubjectId();
     const chapterName = getChapterNameFromUrl();
     const chapterKey = chapterName ? normalizeKey(chapterName) : null;
-    const h1Text = normalizeKey(document.querySelector('main h1')?.textContent || '');
+    const titleCandidates = getOpenedLectureTitleCandidates();
     const iframes = [...document.querySelectorAll('iframe[src*="youtube.com/embed"], iframe[src*="youtube-nocookie.com/embed"]')];
 
     let changed = false;
 
-    iframes.forEach((iframe) => {
+    iframes.forEach((iframe, idx) => {
       const ytId = extractYtId(iframe.src);
       if (!ytId) return;
 
+      // Ensure enablejsapi=1 is present on the YouTube embed URL so postMessage getDuration works reliably
+      try {
+        const u = new URL(iframe.src);
+        if (u.searchParams.get('enablejsapi') !== '1') {
+          u.searchParams.set('enablejsapi', '1');
+          u.searchParams.set('origin', window.location.origin);
+          iframe.src = u.toString();
+        }
+      } catch (_) {}
+
       Object.values(store.lectures).forEach((lec) => {
-        if (lec.subjectId !== subjectId) return;
-        const chapOk = !chapterKey || lec.chapterKey === chapterKey;
-        const titleOk = h1Text && (lec.titleKey === h1Text || h1Text.includes(lec.titleKey) || lec.titleKey.includes(h1Text));
-        if (chapOk && titleOk && lec.ytId !== ytId) {
+        if (matchOpenedLecture(lec, subjectId, chapterKey, titleCandidates, ytId) && lec.ytId !== ytId) {
           lec.ytId = ytId;
           changed = true;
         }
       });
 
+      const frameId = iframe.id || `physiko-yt-${idx}`;
+      if (!iframe.id) iframe.id = frameId;
+
       try {
-        iframe.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: iframe.id || 'yt' }), '*');
-        iframe.contentWindow?.postMessage(JSON.stringify({ event: 'command', func: 'getDuration', args: [] }), '*');
+        iframe.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: frameId, channel: 'widget' }), '*');
+        iframe.contentWindow?.postMessage(JSON.stringify({ event: 'command', func: 'getDuration', args: [], id: frameId, channel: 'widget' }), '*');
       } catch (_) {}
     });
 
     return changed;
   };
+
+  // Actively poll YouTube embeds while viewing a single lecture until duration is captured
+  setInterval(() => {
+    if (!isSingleLectureView()) return;
+    const store = loadStore();
+    if (probeOpenedLectureEmbeds(store)) {
+      saveStore(store);
+    }
+  }, 1200);
 
   window.addEventListener('message', (event) => {
     if (!event.origin || !event.origin.includes('youtube')) return;
@@ -601,24 +638,49 @@
     if (!payload || typeof payload !== 'object') return;
 
     const dur = payload.info?.duration ?? payload.duration;
+    const msgYtId = payload.info?.videoData?.video_id || null;
+
     if (typeof dur === 'number' && Number.isFinite(dur) && dur > 10) {
       const sec = Math.round(dur);
       const store = loadStore();
       const subjectId = getSubjectId();
       const chapterName = getChapterNameFromUrl();
       const chapterKey = chapterName ? normalizeKey(chapterName) : null;
-      const h1Text = normalizeKey(document.querySelector('main h1')?.textContent || '');
+      const titleCandidates = getOpenedLectureTitleCandidates();
+
+      // Also grab ytId from any currently mounted iframe on the page
+      const pageYtIds = [...document.querySelectorAll('iframe[src*="youtube.com/embed"], iframe[src*="youtube-nocookie.com/embed"]')]
+        .map((f) => extractYtId(f.src))
+        .filter(Boolean);
+      const activeYtId = msgYtId || pageYtIds[0] || null;
 
       let updated = false;
       Object.values(store.lectures).forEach((lec) => {
-        if (lec.subjectId !== subjectId) return;
-        const chapOk = !chapterKey || lec.chapterKey === chapterKey;
-        const titleOk = h1Text && (lec.titleKey === h1Text || h1Text.includes(lec.titleKey) || lec.titleKey.includes(h1Text));
-        if (chapOk && titleOk && lec.seconds !== sec) {
-          lec.seconds = sec;
-          updated = true;
+        if (matchOpenedLecture(lec, subjectId, chapterKey, titleCandidates, activeYtId)) {
+          if (activeYtId && lec.ytId !== activeYtId) {
+            lec.ytId = activeYtId;
+            updated = true;
+          }
+          if (lec.seconds !== sec) {
+            lec.seconds = sec;
+            updated = true;
+          }
         }
       });
+
+      // Fallback: if we're on a single-lecture page in a known subject+chapter and only 1 lecture
+      // in that chapter is missing duration (or matches the single lecture page), assign it
+      if (!updated && isSingleLectureView() && subjectId !== 'default-subject' && chapterKey) {
+        const chapLecs = Object.values(store.lectures).filter(
+          (l) => l.subjectId === subjectId && l.chapterKey === chapterKey
+        );
+        const untimed = chapLecs.filter((l) => !(l.seconds > 0));
+        if (untimed.length === 1) {
+          untimed[0].seconds = sec;
+          if (activeYtId) untimed[0].ytId = activeYtId;
+          updated = true;
+        }
+      }
 
       if (updated) {
         saveStore(store);
@@ -1168,8 +1230,9 @@
     const primary = getPrimaryColor();
     const pairs = buildComparisonPairs(store);
 
-    if (pairs.length > 0 && openAccordions.size === 0) {
+    if (pairs.length > 0 && !hasInitializedDefaultAccordion) {
       openAccordions.add(pairs[0].baseKey);
+      hasInitializedDefaultAccordion = true;
     }
 
     [...mainEl.children].forEach((child) => {
