@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.2.2
+// @version      5.2.3
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -2106,6 +2106,7 @@
 
       const entries = buildPushEntries(loadStore(), remoteCache);
       const res = await pushEntries(entries);
+      sendInstallHeartbeat();
       syncStatus = {
         state: 'ok',
         msg: `Last synced ${new Date().toLocaleTimeString()} · uploaded ${res.pushed}` +
@@ -2118,6 +2119,32 @@
       paintSyncBadge();
       if (syncPending) { syncPending = false; schedulePush(); }
     }
+  };
+
+  const INSTALL_ID_KEY = 'physikomatics_install_id_v1';
+  let lastHeartbeatAt = 0;
+  const getInstallId = () => {
+    try {
+      let id = localStorage.getItem(INSTALL_ID_KEY);
+      if (!id) {
+        id = (typeof crypto !== 'undefined' && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        localStorage.setItem(INSTALL_ID_KEY, id);
+      }
+      return id;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const sendInstallHeartbeat = () => {
+    if (Date.now() - lastHeartbeatAt < 30 * 60 * 1000) return;
+    const id = getInstallId();
+    if (!id) return;
+    lastHeartbeatAt = Date.now();
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.2.x';
+    dbRequest('PUT', `stats/installs/${encodeKey(id)}`, { version, lastSeen: Date.now() }, '?print=silent').catch(() => {});
   };
 
   const schedulePush = () => {
