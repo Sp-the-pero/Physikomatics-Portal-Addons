@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.2.3
+// @version      5.3.0
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -10,7 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Sp-the-pero/Physikomatics-Portal-Addons/main/pkm_metrics.user.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
-// @grant        unsafeWindow
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      physikomatics-data-cloud-default-rtdb.asia-southeast1.firebasedatabase.app
 // @run-at       document-idle
 // ==/UserScript==
@@ -24,7 +25,6 @@
 
   const FIREBASE_DB_URL = 'https://physikomatics-data-cloud-default-rtdb.asia-southeast1.firebasedatabase.app';
   const SYNC_PUSH_DEBOUNCE_MS = 2500;
-  const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   // =========================================================================
   // TUNABLE DELAYS (in milliseconds)
@@ -39,6 +39,49 @@
   let hasInitializedDefaultAccordion = false;
   let chapterSearchDraft = '';
   let chapterSearchQuery = '';
+  let lastKnownUrl = window.location.href;
+
+  // =========================================================================
+  // PRIVATE EXTENSION STORAGE HELPERS (zero window.localStorage footprint)
+  // =========================================================================
+  const gmReadJson = (key, fallback = null) => {
+    try {
+      if (typeof GM_getValue === 'function') {
+        const raw = GM_getValue(key, null);
+        if (raw === null || raw === undefined) return fallback;
+        return typeof raw === 'string' ? JSON.parse(raw) : raw;
+      }
+    } catch (_) {}
+    return fallback;
+  };
+
+  const gmWriteJson = (key, val) => {
+    try {
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(key, JSON.stringify(val));
+      }
+    } catch (_) {}
+  };
+
+  // One-time migration from legacy window.localStorage keys into Tampermonkey storage,
+  // then clean up window.localStorage so the webpage sees zero extra keys.
+  const migrateLegacyLocalStorage = () => {
+    try {
+      const legacyStore = window.localStorage.getItem(STORAGE_KEY);
+      if (legacyStore && !gmReadJson(STORAGE_KEY, null)) {
+        gmWriteJson(STORAGE_KEY, JSON.parse(legacyStore));
+      }
+      window.localStorage.removeItem(STORAGE_KEY);
+
+      const legacyInstallId = window.localStorage.getItem('physikomatics_install_id_v1');
+      if (legacyInstallId && !gmReadJson('physikomatics_install_id_v1', null)) {
+        gmWriteJson('physikomatics_install_id_v1', legacyInstallId);
+      }
+      window.localStorage.removeItem('physikomatics_install_id_v1');
+      window.localStorage.removeItem('physikomatics_runner_v1');
+    } catch (_) {}
+  };
+  migrateLegacyLocalStorage();
 
   const normalizeKey = (text) => String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
 
@@ -91,7 +134,7 @@
 
   const loadStore = () => {
     try {
-      const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
+      const data = gmReadJson(STORAGE_KEY, null);
       const store = data && typeof data === 'object'
         ? {
             lectures: data.lectures || {},
@@ -100,7 +143,7 @@
           }
         : { lectures: {}, chapterTotals: {}, subjects: {} };
       if (sanitizeStore(store)) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+        gmWriteJson(STORAGE_KEY, store);
       }
       return store;
     } catch (_) {
@@ -109,7 +152,7 @@
   };
 
   const saveStore = (store) => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+    gmWriteJson(STORAGE_KEY, store);
     window.dispatchEvent(new CustomEvent('physiko-store-updated'));
     schedulePush();
   };
@@ -2002,7 +2045,7 @@
         mergeRemote(store, snap);
         repairAndBackfillStore(store);
         sanitizeStore(store);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+        gmWriteJson(STORAGE_KEY, store);
         window.dispatchEvent(new CustomEvent('physiko-store-updated'));
 
         // Reset remoteCache so every entry in the imported file is verified & pushed to Firebase
@@ -2094,13 +2137,13 @@
         const repaired = repairAndBackfillStore(store);
         if (pulled || repaired) {
           sanitizeStore(store);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+          gmWriteJson(STORAGE_KEY, store);
           window.dispatchEvent(new CustomEvent('physiko-store-updated'));
         }
       } else {
         const store = loadStore();
         if (repairAndBackfillStore(store)) {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+          gmWriteJson(STORAGE_KEY, store);
         }
       }
 
@@ -2125,12 +2168,12 @@
   let lastHeartbeatAt = 0;
   const getInstallId = () => {
     try {
-      let id = localStorage.getItem(INSTALL_ID_KEY);
+      let id = gmReadJson(INSTALL_ID_KEY, null);
       if (!id) {
         id = (typeof crypto !== 'undefined' && crypto.randomUUID)
           ? crypto.randomUUID()
           : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-        localStorage.setItem(INSTALL_ID_KEY, id);
+        gmWriteJson(INSTALL_ID_KEY, id);
       }
       return id;
     } catch (_) {
@@ -2138,13 +2181,64 @@
     }
   };
 
+  const getHeaderUserInfo = () => {
+    try {
+      const header = document.querySelector('header.ant-layout-header, header');
+      if (!header) return { userName: '', rollNo: '' };
+      const triggers = [...header.querySelectorAll('.ant-dropdown-trigger')];
+      for (const trig of triggers) {
+        const secEl = trig.querySelector('.ant-typography-secondary');
+        const secTxt = (secEl?.textContent || '').trim();
+        if (/roll\s*no/i.test(secTxt)) {
+          const nameEl = [...trig.querySelectorAll('.ant-typography')].find(
+            (el) => !el.classList.contains('ant-typography-secondary')
+          );
+          const userName = (nameEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          const rollMatch = secTxt.match(/roll\s*no\s*:\s*([^)]+)/i);
+          const rollNo = (rollMatch ? rollMatch[1] : secTxt).replace(/\s+/g, ' ').trim().slice(0, 60);
+          return { userName, rollNo };
+        }
+      }
+    } catch (_) {}
+    return { userName: '', rollNo: '' };
+  };
+
+  const formatHumanTimestamp = (ms) => {
+    try {
+      return new Date(ms).toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true
+      });
+    } catch (_) {
+      return new Date(ms).toISOString();
+    }
+  };
+
   const sendInstallHeartbeat = () => {
-    if (Date.now() - lastHeartbeatAt < 30 * 60 * 1000) return;
     const id = getInstallId();
     if (!id) return;
+    const { userName, rollNo } = getHeaderUserInfo();
+    const prevMeta = gmReadJson('physikomatics_hb_meta_v1', {}) || {};
+    const identityNewlyFound = Boolean((userName && !prevMeta.userName) || (rollNo && !prevMeta.rollNo));
+    if (!identityNewlyFound && Date.now() - lastHeartbeatAt < 30 * 60 * 1000) return;
+
     lastHeartbeatAt = Date.now();
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.2.x';
-    dbRequest('PUT', `stats/installs/${encodeKey(id)}`, { version, lastSeen: Date.now() }, '?print=silent').catch(() => {});
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.0';
+    const payload = {
+      version,
+      lastSeen: lastHeartbeatAt,
+      lastSeenText: formatHumanTimestamp(lastHeartbeatAt)
+    };
+    if (userName) payload.userName = userName;
+    if (rollNo) payload.rollNo = rollNo;
+
+    gmWriteJson('physikomatics_hb_meta_v1', { userName: userName || prevMeta.userName || '', rollNo: rollNo || prevMeta.rollNo || '' });
+    dbRequest('PUT', `stats/installs/${encodeKey(id)}`, payload, '?print=silent').catch(() => {});
   };
 
   const schedulePush = () => {
@@ -2189,20 +2283,19 @@
     else renderChapterMetrics(s);
   };
   window.addEventListener('physiko-store-updated', onStoreChanged);
-  window.addEventListener('storage', (e) => { if (e.key === STORAGE_KEY) onStoreChanged(); });
 
-  const wrapHistory = (name) => {
-    const orig = PAGE.history[name];
-    PAGE.history[name] = function (...args) {
-      const res = orig.apply(this, args);
+  // Passive URL polling instead of wrapping history.pushState / replaceState
+  setInterval(() => {
+    const currentUrl = window.location.href;
+    if (currentUrl !== lastKnownUrl) {
+      lastKnownUrl = currentUrl;
       if (comparisonViewOpen) comparisonViewOpen = false;
       setTimeout(run, DELAY_HISTORY_NAV_MS);
-      return res;
-    };
-  };
-  wrapHistory('pushState');
-  wrapHistory('replaceState');
+    }
+  }, 500);
+
   window.addEventListener('popstate', () => {
+    lastKnownUrl = window.location.href;
     if (comparisonViewOpen) closeComparisonView();
     setTimeout(run, DELAY_HISTORY_NAV_MS);
   });
