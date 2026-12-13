@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.3.0
+// @version      5.3.1
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -2177,14 +2177,14 @@
       }
       return id;
     } catch (_) {
-      return null;
+      return '';
     }
   };
 
-  const getHeaderUserInfo = () => {
+  const getHeaderUserName = () => {
     try {
       const header = document.querySelector('header.ant-layout-header, header');
-      if (!header) return { userName: '', rollNo: '' };
+      if (!header) return '';
       const triggers = [...header.querySelectorAll('.ant-dropdown-trigger')];
       for (const trig of triggers) {
         const secEl = trig.querySelector('.ant-typography-secondary');
@@ -2193,14 +2193,18 @@
           const nameEl = [...trig.querySelectorAll('.ant-typography')].find(
             (el) => !el.classList.contains('ant-typography-secondary')
           );
-          const userName = (nameEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-          const rollMatch = secTxt.match(/roll\s*no\s*:\s*([^)]+)/i);
-          const rollNo = (rollMatch ? rollMatch[1] : secTxt).replace(/\s+/g, ' ').trim().slice(0, 60);
-          return { userName, rollNo };
+          return (nameEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        }
+      }
+      // Fallback: check spans inside header dropdown triggers
+      for (const trig of triggers) {
+        const spans = [...trig.querySelectorAll('span.ant-typography')];
+        if (spans.length >= 2 && /roll\s*no/i.test(trig.textContent || '')) {
+          return (spans[0]?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
         }
       }
     } catch (_) {}
-    return { userName: '', rollNo: '' };
+    return '';
   };
 
   const formatHumanTimestamp = (ms) => {
@@ -2222,22 +2226,21 @@
   const sendInstallHeartbeat = () => {
     const id = getInstallId();
     if (!id) return;
-    const { userName, rollNo } = getHeaderUserInfo();
-    const prevMeta = gmReadJson('physikomatics_hb_meta_v1', {}) || {};
-    const identityNewlyFound = Boolean((userName && !prevMeta.userName) || (rollNo && !prevMeta.rollNo));
-    if (!identityNewlyFound && Date.now() - lastHeartbeatAt < 30 * 60 * 1000) return;
+    const userName = getHeaderUserName();
+    const prevMeta = gmReadJson('physikomatics_hb_meta_v2', {}) || {};
+    const nameUpdated = Boolean(userName && prevMeta.userName !== userName);
+    if (!nameUpdated && Date.now() - lastHeartbeatAt < 30 * 60 * 1000) return;
 
     lastHeartbeatAt = Date.now();
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.0';
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.1';
     const payload = {
       version,
       lastSeen: lastHeartbeatAt,
       lastSeenText: formatHumanTimestamp(lastHeartbeatAt)
     };
     if (userName) payload.userName = userName;
-    if (rollNo) payload.rollNo = rollNo;
 
-    gmWriteJson('physikomatics_hb_meta_v1', { userName: userName || prevMeta.userName || '', rollNo: rollNo || prevMeta.rollNo || '' });
+    gmWriteJson('physikomatics_hb_meta_v2', { userName: userName || prevMeta.userName || '' });
     dbRequest('PUT', `stats/installs/${encodeKey(id)}`, payload, '?print=silent').catch(() => {});
   };
 
@@ -2260,6 +2263,7 @@
   const run = () => {
     ensureSyncBadge();
     ensureSidebarComparisonItem();
+    sendInstallHeartbeat();
     const store = loadStore();
     const metaChanged = syncSubjectMetadata(store);
     const listChanged = !comparisonViewOpen && syncRecordingsList(store);
