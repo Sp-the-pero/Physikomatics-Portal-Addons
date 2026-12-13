@@ -19,7 +19,7 @@
 
 (() => {
   'use strict';
-
+  
   const STORAGE_KEY = 'physikomatics_chapters_v2';
   const BAR_WIDTH_PX = 250;
 
@@ -2185,22 +2185,36 @@
     try {
       const header = document.querySelector('header.ant-layout-header, header');
       if (!header) return '';
-      const triggers = [...header.querySelectorAll('.ant-dropdown-trigger')];
+
+      // 1. Look for dropdown trigger containing Roll no / user profile info
+      const triggers = [...header.querySelectorAll('.ant-dropdown-trigger, [role="button"], button')];
       for (const trig of triggers) {
-        const secEl = trig.querySelector('.ant-typography-secondary');
-        const secTxt = (secEl?.textContent || '').trim();
-        if (/roll\s*no/i.test(secTxt)) {
-          const nameEl = [...trig.querySelectorAll('.ant-typography')].find(
-            (el) => !el.classList.contains('ant-typography-secondary')
+        const rawText = (trig.innerText || trig.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!rawText) continue;
+
+        if (/roll\s*no/i.test(rawText)) {
+          const typographies = [...trig.querySelectorAll('.ant-typography, span, strong')].filter(
+            (el) =>
+              el.children.length === 0 &&
+              !el.closest('.anticon') &&
+              !/roll\s*no/i.test(el.textContent || '') &&
+              !/\bdown\b/i.test(el.getAttribute('aria-label') || '')
           );
-          return (nameEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-        }
-      }
-      // Fallback: check spans inside header dropdown triggers
-      for (const trig of triggers) {
-        const spans = [...trig.querySelectorAll('span.ant-typography')];
-        if (spans.length >= 2 && /roll\s*no/i.test(trig.textContent || '')) {
-          return (spans[0]?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          if (typographies.length > 0) {
+            const candidate = typographies[0].textContent.replace(/\s+/g, ' ').trim();
+            if (candidate && candidate.length >= 2 && candidate.length <= 120) {
+              return candidate.slice(0, 120);
+            }
+          }
+
+          // Fallback: strip "(Roll no: ...)" from combined string
+          const cleaned = rawText
+            .replace(/\(?\s*roll\s*no\s*:[^)]*\)?/gi, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (cleaned && cleaned.length >= 2 && cleaned.length <= 120) {
+            return cleaned.slice(0, 120);
+          }
         }
       }
     } catch (_) {}
@@ -2226,22 +2240,29 @@
   const sendInstallHeartbeat = () => {
     const id = getInstallId();
     if (!id) return;
+    const now = Date.now();
     const userName = getHeaderUserName();
     const prevMeta = gmReadJson('physikomatics_hb_meta_v2', {}) || {};
-    const nameUpdated = Boolean(userName && prevMeta.userName !== userName);
-    if (!nameUpdated && Date.now() - lastHeartbeatAt < 30 * 60 * 1000) return;
+    const resolvedName = userName || prevMeta.userName || '';
+    const nameChanged = Boolean(resolvedName && prevMeta.userName !== resolvedName);
 
-    lastHeartbeatAt = Date.now();
+    // If we still don't have a userName yet, retry quickly instead of waiting 30 mins
+    const cooldownMs = resolvedName ? 30 * 60 * 1000 : 3000;
+    if (!nameChanged && now - lastHeartbeatAt < cooldownMs) return;
+
+    lastHeartbeatAt = now;
     const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.1';
     const payload = {
       version,
-      lastSeen: lastHeartbeatAt,
-      lastSeenText: formatHumanTimestamp(lastHeartbeatAt)
+      lastSeen: now,
+      lastSeenText: formatHumanTimestamp(now)
     };
-    if (userName) payload.userName = userName;
+    if (resolvedName) payload.userName = resolvedName;
 
-    gmWriteJson('physikomatics_hb_meta_v2', { userName: userName || prevMeta.userName || '' });
-    dbRequest('PUT', `stats/installs/${encodeKey(id)}`, payload, '?print=silent').catch(() => {});
+    gmWriteJson('physikomatics_hb_meta_v2', { userName: resolvedName });
+    dbRequest('PATCH', `stats/installs/${encodeKey(id)}`, payload, '?print=silent').catch((err) => {
+      console.warn('[Physiko Heartbeat] Firebase write failed:', err?.message || err);
+    });
   };
 
   const schedulePush = () => {
