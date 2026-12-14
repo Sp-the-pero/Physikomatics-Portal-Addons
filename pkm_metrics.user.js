@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.3.1
+// @version      5.3.2
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -19,7 +19,30 @@
 
 (() => {
   'use strict';
-  
+
+  // =========================================================================
+  // [PRIVATE GUARD START] — BUNDLE-FINGERPRINT GUARD (REMOVE BEFORE PUBLIC RELEASE)
+  // Blocks all DOM injection if the portal updates its main JS bundle hash.
+  // =========================================================================
+  const VERIFIED_BUNDLE_NAME = 'index-DEFmgng46G.js';
+  const checkPortalBundleSafe = () => {
+    const scripts = [...document.scripts].map((s) => s.src).filter(Boolean);
+    const mainBundle = scripts.find((src) => /\/assets\/index-[^/?#]+\.js/i.test(src));
+    if (!mainBundle) return true; // Wait until bundle tag is present
+    const fileName = mainBundle.split('/').pop().split('?')[0];
+    if (fileName !== VERIFIED_BUNDLE_NAME) {
+      console.warn(
+        `[Physiko Guard] Portal JS bundle changed (${VERIFIED_BUNDLE_NAME} -> ${fileName}). DOM injection paused until verified.`
+      );
+      return false;
+    }
+    return true;
+  };
+  if (!checkPortalBundleSafe()) return;
+  // =========================================================================
+  // [PRIVATE GUARD END]
+  // =========================================================================
+
   const STORAGE_KEY = 'physikomatics_chapters_v2';
   const BAR_WIDTH_PX = 250;
 
@@ -2217,6 +2240,18 @@
           }
         }
       }
+
+      // 2. Fallback: rightmost dropdown trigger in header that carries text (for accounts without Roll no shown)
+      for (let i = triggers.length - 1; i >= 0; i--) {
+        const trig = triggers[i];
+        const rawText = (trig.innerText || trig.textContent || '')
+          .replace(/\(?\s*roll\s*no\s*:[^)]*\)?/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (rawText && rawText.length >= 2 && rawText.length <= 120 && !/batch|ecat|mdcat|net/i.test(rawText)) {
+          return rawText.slice(0, 120);
+        }
+      }
     } catch (_) {}
     return '';
   };
@@ -2229,7 +2264,6 @@
         year: 'numeric',
         hour: '2-digit',
         minute: '2-digit',
-        second: '2-digit',
         hour12: true
       });
     } catch (_) {
@@ -2237,30 +2271,70 @@
     }
   };
 
+  const getDeviceType = () => {
+    try {
+      if (navigator.userAgentData && typeof navigator.userAgentData.mobile === 'boolean') {
+        return navigator.userAgentData.mobile ? 'Mobile' : 'Desktop';
+      }
+      return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(navigator.userAgent || '')
+        ? 'Mobile'
+        : 'Desktop';
+    } catch (_) {
+      return 'Unknown';
+    }
+  };
+
+  const getPortalTheme = () => {
+    try {
+      const raw = window.localStorage.getItem('theme');
+      if (raw && typeof raw === 'string') {
+        return raw.replace(/^["']|["']$/g, '').trim().slice(0, 40) || 'Unknown';
+      }
+    } catch (_) {}
+    return 'Unknown';
+  };
+
   const sendInstallHeartbeat = () => {
     const id = getInstallId();
     if (!id) return;
     const now = Date.now();
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.2';
     const userName = getHeaderUserName();
     const prevMeta = gmReadJson('physikomatics_hb_meta_v2', {}) || {};
     const resolvedName = userName || prevMeta.userName || '';
+    const theme = getPortalTheme();
     const nameChanged = Boolean(resolvedName && prevMeta.userName !== resolvedName);
+    const versionChanged = prevMeta.version !== version;
+    const themeChanged = prevMeta.theme !== theme;
 
-    // If we still don't have a userName yet, retry quickly instead of waiting 30 mins
-    const cooldownMs = resolvedName ? 30 * 60 * 1000 : 3000;
-    if (!nameChanged && now - lastHeartbeatAt < cooldownMs) return;
+    const updatedAt = (versionChanged || !prevMeta.updatedAt) ? now : prevMeta.updatedAt;
+    const updatedAtText = (versionChanged || !prevMeta.updatedAtText) ? formatHumanTimestamp(updatedAt) : prevMeta.updatedAtText;
+    const device = getDeviceType();
+
+    // If we still don't have a userName yet, retry every 1 minute instead of waiting 30 mins
+    const cooldownMs = resolvedName ? 30 * 60 * 1000 : 60 * 1000;
+    if (!nameChanged && !versionChanged && !themeChanged && now - lastHeartbeatAt < cooldownMs) return;
 
     lastHeartbeatAt = now;
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.1';
     const payload = {
+      '01_name': resolvedName || 'Unknown',
+      '02_version': version,
+      '03_lastOnline': formatHumanTimestamp(now),
+      '04_device': device,
+      '05_theme': theme,
+      '06_DateUpdated': updatedAtText,
       version,
-      lastSeen: now,
-      lastSeenText: formatHumanTimestamp(now)
+      lastSeen: now
     };
-    if (resolvedName) payload.userName = resolvedName;
 
-    gmWriteJson('physikomatics_hb_meta_v2', { userName: resolvedName });
-    dbRequest('PATCH', `stats/installs/${encodeKey(id)}`, payload, '?print=silent').catch((err) => {
+    gmWriteJson('physikomatics_hb_meta_v2', {
+      userName: resolvedName,
+      version,
+      updatedAt,
+      updatedAtText,
+      theme
+    });
+    dbRequest('PUT', `stats/installs/${encodeKey(id)}`, payload, '?print=silent').catch((err) => {
       console.warn('[Physiko Heartbeat] Firebase write failed:', err?.message || err);
     });
   };
@@ -2324,6 +2398,7 @@
     if (comparisonViewOpen) closeComparisonView();
     setTimeout(run, DELAY_HISTORY_NAV_MS);
   });
+
 
   let timer = null;
   new MutationObserver(() => {
