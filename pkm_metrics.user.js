@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.3.2
+// @version      5.3.3
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -22,23 +22,27 @@
 
   // =========================================================================
   // [PRIVATE GUARD START] — BUNDLE-FINGERPRINT GUARD (REMOVE BEFORE PUBLIC RELEASE)
-  // Blocks all DOM injection if the portal updates its main JS bundle hash.
+  // Blocks all DOM injection if the portal updates its main JS bundle hash,
+  // while still allowing passive read-only metadata sync & heartbeat.
   // =========================================================================
   const VERIFIED_BUNDLE_NAME = 'index-DEFmgng46G.js';
-  const checkPortalBundleSafe = () => {
+  let bundleWarned = false;
+  const isDomInjectionAllowed = () => {
     const scripts = [...document.scripts].map((s) => s.src).filter(Boolean);
     const mainBundle = scripts.find((src) => /\/assets\/index-[^/?#]+\.js/i.test(src));
-    if (!mainBundle) return true; // Wait until bundle tag is present
+    if (!mainBundle) return false; // Wait until main bundle tag is confirmed
     const fileName = mainBundle.split('/').pop().split('?')[0];
     if (fileName !== VERIFIED_BUNDLE_NAME) {
-      console.warn(
-        `[Physiko Guard] Portal JS bundle changed (${VERIFIED_BUNDLE_NAME} -> ${fileName}). DOM injection paused until verified.`
-      );
+      if (!bundleWarned) {
+        bundleWarned = true;
+        console.warn(
+          `[Physiko Guard] Portal JS bundle changed (${VERIFIED_BUNDLE_NAME} -> ${fileName}). DOM injection paused until verified; read-only sync remains active.`
+        );
+      }
       return false;
     }
     return true;
   };
-  if (!checkPortalBundleSafe()) return;
   // =========================================================================
   // [PRIVATE GUARD END]
   // =========================================================================
@@ -494,51 +498,43 @@
 
   const attachDoneToggle = (card, lectureId, store) => {
     const primary = getPrimaryColor();
-
-    if (card.dataset.physikoDone === '1') {
-      const wrap = card.querySelector('.physiko-done-wrap');
-      if (wrap) {
-        wrap.style.color = '#4b5563';
-        const cb = wrap.querySelector('input[type="checkbox"]');
-        if (cb) cb.style.accentColor = primary;
-      }
-      return;
-    }
-    card.dataset.physikoDone = '1';
-
     const row = card.querySelector('.ant-card-body > .flex') || card.querySelector('.ant-card-body');
     if (!row) return;
 
-    const wrap = document.createElement('label');
-    wrap.className = 'physiko-done-wrap';
-    wrap.style.cssText = `
-      display: inline-flex; align-items: center; gap: 5px; margin-left: auto;
-      font-size: 12px; color: #4b5563; cursor: pointer; user-select: none; flex-shrink: 0;
-    `;
+    let label = [...row.children].find((el) => el.tagName === 'LABEL' && el.querySelector('input[type="checkbox"]'));
+    let cb = label?.querySelector('input[type="checkbox"]');
 
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = Boolean(store.lectures[lectureId]?.completed);
+    if (!label) {
+      label = document.createElement('label');
+      label.style.cssText = 'display:inline-flex;align-items:center;gap:5px;margin-left:auto;font-size:12px;color:#4b5563;cursor:pointer;user-select:none;flex-shrink:0;';
+
+      cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.style.cssText = `cursor:pointer;accent-color:${primary};margin:0;`;
+
+      const txt = document.createElement('span');
+      txt.textContent = 'Completed';
+
+      label.addEventListener('click', (e) => e.stopPropagation());
+      cb.addEventListener('change', (e) => {
+        e.stopPropagation();
+        const latest = loadStore();
+        const currentId = cb.dataset.lectureId;
+        if (currentId && latest.lectures[currentId]) {
+          latest.lectures[currentId].completed = cb.checked;
+          saveStore(latest);
+          renderChapterMetrics(latest);
+        }
+      });
+
+      label.appendChild(cb);
+      label.appendChild(txt);
+      row.appendChild(label);
+    }
+
     cb.dataset.lectureId = lectureId;
-    cb.style.cssText = `cursor: pointer; accent-color: ${primary}; margin: 0;`;
-
-    const txt = document.createElement('span');
-    txt.textContent = 'Completed';
-
-    wrap.addEventListener('click', (e) => e.stopPropagation());
-    cb.addEventListener('change', (e) => {
-      e.stopPropagation();
-      const latest = loadStore();
-      if (latest.lectures[lectureId]) {
-        latest.lectures[lectureId].completed = cb.checked;
-        saveStore(latest);
-        renderChapterMetrics(latest);
-      }
-    });
-
-    wrap.appendChild(cb);
-    wrap.appendChild(txt);
-    row.appendChild(wrap);
+    cb.style.accentColor = primary;
+    cb.checked = Boolean(store.lectures[lectureId]?.completed);
   };
 
   const syncRecordingsList = (store) => {
@@ -609,8 +605,10 @@
       }
 
       store.lectures[id] = next;
-      attachDoneToggle(card, next.id, store);
-      renderCardDurationBadge(card, finalSeconds);
+      if (isDomInjectionAllowed()) {
+        attachDoneToggle(card, next.id, store);
+        renderCardDurationBadge(card, finalSeconds);
+      }
     });
 
     Object.keys(store.lectures).forEach((existingId) => {
@@ -771,6 +769,7 @@
   };
 
   const renderChapterMetrics = (store) => {
+    if (!isDomInjectionAllowed()) return;
     if (comparisonViewOpen) return;
     const subjectId = getSubjectId();
     const chapterRows = findChapterRows();
@@ -837,48 +836,44 @@
         // "Chapter Level Qs: 180" is never collapsed into inline text.
         const metaFlexRow = [...infoCol.children].find((el) =>
           el !== titleEl &&
-          !el.classList?.contains('physiko-sub-highlights') &&
+          !el.dataset?.ptBadgeRow &&
           /topic/i.test(el.textContent || '')
         );
-
-        let subLine = infoCol.querySelector('.physiko-sub-highlights');
-        if (!subLine) {
-          subLine = document.createElement('div');
-          subLine.className = 'physiko-sub-highlights';
-        }
 
         const totalLecBadge = expectedTotal > 0 ? `${expectedTotal} Lectures` : '0 Lectures';
         const totalTimeBadge = allDurationsKnown
           ? `Total: ${formatCompactDuration(st.totalSec)}`
           : (expectedTotal > 0 ? `Timed: ${st.timedCount}/${expectedTotal}` : 'Total: —');
 
-        subLine.innerHTML = `
-          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:rgba(13,110,110,0.12);color:${primaryColor};border:1px solid rgba(13,110,110,0.28);">${totalLecBadge}</span>
-          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:${allDurationsKnown ? 'rgba(13,110,110,0.12)' : '#f3f4f6'};color:${allDurationsKnown ? primaryColor : '#374151'};border:1px solid ${allDurationsKnown ? 'rgba(13,110,110,0.28)' : '#d1d5db'};">${totalTimeBadge}</span>
-        `;
-
+        const targetContainer = metaFlexRow || infoCol;
         if (metaFlexRow) {
           metaFlexRow.style.display = 'flex';
           metaFlexRow.style.flexWrap = 'wrap';
           metaFlexRow.style.alignItems = 'center';
           metaFlexRow.style.columnGap = '12px';
           metaFlexRow.style.rowGap = '4px';
-          subLine.style.cssText = 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:2px;';
-          if (subLine.parentElement !== metaFlexRow) {
-            metaFlexRow.appendChild(subLine);
-          }
-        } else {
-          subLine.style.cssText = 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px;';
-          if (subLine.parentElement !== infoCol) {
-            infoCol.appendChild(subLine);
-          }
         }
+
+        let badgeWrap = [...targetContainer.children].find((el) => el.dataset?.ptBadgeRow === '1');
+        if (!badgeWrap) {
+          badgeWrap = document.createElement('span');
+          badgeWrap.dataset.ptBadgeRow = '1';
+          badgeWrap.style.cssText = metaFlexRow
+            ? 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:2px;'
+            : 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px;';
+          targetContainer.appendChild(badgeWrap);
+        }
+
+        badgeWrap.innerHTML = `
+          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:rgba(13,110,110,0.12);color:${primaryColor};border:1px solid rgba(13,110,110,0.28);">${totalLecBadge}</span>
+          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:${allDurationsKnown ? 'rgba(13,110,110,0.12)' : '#f3f4f6'};color:${allDurationsKnown ? primaryColor : '#374151'};border:1px solid ${allDurationsKnown ? 'rgba(13,110,110,0.28)' : '#d1d5db'};">${totalTimeBadge}</span>
+        `;
       }
 
-      let rightSlot = headerRow.querySelector('.physiko-chapter-right');
+      let rightSlot = [...headerRow.children].find((el) => el.dataset?.ptRightSlot === '1');
       if (!rightSlot) {
         rightSlot = document.createElement('div');
-        rightSlot.className = 'physiko-chapter-right';
+        rightSlot.dataset.ptRightSlot = '1';
         headerRow.appendChild(rightSlot);
       }
 
@@ -1282,12 +1277,14 @@
   };
 
   const renderComparisonView = (force = false) => {
+    if (!isDomInjectionAllowed()) return;
     const mainEl = document.querySelector('main');
     if (!mainEl) return;
 
+    const existingView = [...mainEl.children].find((el) => el.dataset?.ptCompView === '1');
+
     // Never clobber the active search input while the user is typing into it
-    const activeEl = document.activeElement;
-    if (!force && activeEl && activeEl.id === 'pt-chapter-search-input') {
+    if (!force && existingView && document.activeElement?.id === 'pt-chapter-search-input') {
       return;
     }
 
@@ -1302,7 +1299,7 @@
     }
 
     [...mainEl.children].forEach((child) => {
-      if (child.id !== 'physiko-comparison-view') {
+      if (child.dataset?.ptCompView !== '1') {
         if (child.style.display !== 'none') {
           child.dataset.physikoPrevDisplay = child.style.display || '';
         }
@@ -1310,10 +1307,10 @@
       }
     });
 
-    let view = document.getElementById('physiko-comparison-view');
+    let view = existingView;
     if (!view) {
       view = document.createElement('div');
-      view.id = 'physiko-comparison-view';
+      view.dataset.ptCompView = '1';
       view.style.cssText = 'display:flex;flex-direction:column;gap:16px;width:100%;';
       mainEl.appendChild(view);
     }
@@ -1494,13 +1491,21 @@
 
     view.innerHTML = `
       <style>
-        #physiko-comparison-view .physiko-comp-row:hover {
+        .pt-comp-wrap {
+          display: flex;
+          flex-direction: column;
+          gap: 16px;
+          width: 100%;
+          font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        }
+        .physiko-comp-row:hover {
           background-color: #f8fafc !important;
         }
-        #physiko-comparison-view .physiko-comp-toggle:hover {
+        .physiko-comp-toggle:hover {
           background-color: #f1f5f9 !important;
         }
       </style>
+      <div class="pt-comp-wrap">
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:4px;width:100%;">
         <div>
           <h1 style="margin:0;font-size:21px;font-weight:700;color:#111827;letter-spacing:-0.01em;">Batch Comparison (2025–26 vs 2026–27)</h1>
@@ -1541,25 +1546,26 @@
       <div style="display:flex;flex-direction:column;gap:14px;width:100%;">
         ${cardsHtml}
       </div>
+      </div>
     `;
 
     const executeChapterSearch = () => {
-      const inputEl = document.getElementById('pt-chapter-search-input');
+      const inputEl = view.querySelector('#pt-chapter-search-input');
       chapterSearchDraft = inputEl ? inputEl.value : chapterSearchDraft;
       chapterSearchQuery = chapterSearchDraft.trim();
       renderComparisonView(true);
-      const refocused = document.getElementById('pt-chapter-search-input');
+      const refocused = view.querySelector('#pt-chapter-search-input');
       if (refocused) {
         refocused.focus();
         refocused.setSelectionRange(refocused.value.length, refocused.value.length);
       }
     };
 
-    const searchInput = document.getElementById('pt-chapter-search-input');
+    const searchInput = view.querySelector('#pt-chapter-search-input');
     if (searchInput) {
       searchInput.oninput = (e) => {
         chapterSearchDraft = e.target.value || '';
-        const clearBtn = document.getElementById('pt-chapter-search-clear');
+        const clearBtn = view.querySelector('#pt-chapter-search-clear');
         if (clearBtn) {
           clearBtn.style.display = (chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none';
         }
@@ -1572,18 +1578,18 @@
       };
     }
 
-    const submitSearchBtn = document.getElementById('pt-chapter-search-submit');
+    const submitSearchBtn = view.querySelector('#pt-chapter-search-submit');
     if (submitSearchBtn) {
       submitSearchBtn.onclick = () => executeChapterSearch();
     }
 
-    const clearSearchBtn = document.getElementById('pt-chapter-search-clear');
+    const clearSearchBtn = view.querySelector('#pt-chapter-search-clear');
     if (clearSearchBtn) {
       clearSearchBtn.onclick = () => {
         chapterSearchDraft = '';
         chapterSearchQuery = '';
         renderComparisonView(true);
-        setTimeout(() => document.getElementById('pt-chapter-search-input')?.focus(), 0);
+        setTimeout(() => view.querySelector('#pt-chapter-search-input')?.focus(), 0);
       };
     }
 
@@ -1596,7 +1602,7 @@
       };
     });
 
-    const expAll = document.getElementById('pt-comp-expand-all');
+    const expAll = view.querySelector('#pt-comp-expand-all');
     if (expAll) {
       expAll.onclick = () => {
         pairs.forEach((p) => openAccordions.add(p.baseKey));
@@ -1604,7 +1610,7 @@
       };
     }
 
-    const colAll = document.getElementById('pt-comp-collapse-all');
+    const colAll = view.querySelector('#pt-comp-collapse-all');
     if (colAll) {
       colAll.onclick = () => {
         openAccordions.clear();
@@ -1612,7 +1618,7 @@
       };
     }
 
-    const closeBtn = document.getElementById('pt-comp-close');
+    const closeBtn = view.querySelector('#pt-comp-close');
     if (closeBtn) {
       closeBtn.onclick = () => closeComparisonView();
     }
@@ -1621,14 +1627,13 @@
   const closeComparisonView = () => {
     if (!comparisonViewOpen) return;
     comparisonViewOpen = false;
-    const view = document.getElementById('physiko-comparison-view');
-    if (view) view.style.display = 'none';
-
     const mainEl = document.querySelector('main');
     if (mainEl) {
       delete mainEl.dataset.physikoComparisonOpen;
       [...mainEl.children].forEach((child) => {
-        if (child.id !== 'physiko-comparison-view') {
+        if (child.dataset?.ptCompView === '1') {
+          child.style.display = 'none';
+        } else {
           child.style.display = child.dataset.physikoPrevDisplay || '';
         }
       });
@@ -1651,6 +1656,7 @@
   };
 
   const ensureSidebarComparisonItem = () => {
+    if (!isDomInjectionAllowed()) return;
     const sidebarMenu = document.querySelector('aside .ant-menu, .ant-layout-sider .ant-menu');
     if (!sidebarMenu) return;
 
@@ -2084,15 +2090,19 @@
   };
 
   const refreshDoneCheckboxes = (store) => {
-    document.querySelectorAll('.physiko-done-wrap input[type="checkbox"]').forEach((cb) => {
-      const lec = store.lectures[cb.dataset.lectureId];
-      if (lec && cb.checked !== Boolean(lec.completed)) cb.checked = Boolean(lec.completed);
+    document.querySelectorAll('main .ant-card').forEach((card) => {
+      const row = card.querySelector('.ant-card-body > .flex') || card.querySelector('.ant-card-body');
+      const cb = row?.querySelector('label input[type="checkbox"]');
+      if (cb) {
+        const lec = store.lectures[cb.dataset.lectureId];
+        if (lec && cb.checked !== Boolean(lec.completed)) cb.checked = Boolean(lec.completed);
+      }
     });
   };
 
   const paintSyncBadge = () => {
-    const el = document.getElementById('physiko-sync-badge');
-    if (!el) return;
+    const pill = [...document.body.children].find((el) => el.dataset?.ptSyncPill === '1');
+    if (!pill) return;
     const map = {
       idle: ['☁ Sync', '#6b7280'],
       syncing: ['☁ Syncing…', '#6b7280'],
@@ -2100,41 +2110,25 @@
       error: ['☁ Sync failed', '#b91c1c']
     };
     const [label, color] = map[syncStatus.state] || map.idle;
-    const textEl = el.querySelector('.physiko-sync-text');
-    if (textEl) {
-      if (textEl.textContent !== label) textEl.textContent = label;
-      textEl.style.color = color;
-    }
-    el.title = (syncStatus.msg ? syncStatus.msg + '\n' : '') + 'Click status to sync now, or Import JSON to upload a backup';
+    if (pill.textContent !== label) pill.textContent = label;
+    pill.style.color = color;
+    pill.title = (syncStatus.msg ? syncStatus.msg + '\n' : '') + 'Click to sync now';
   };
 
   const ensureSyncBadge = () => {
-    if (document.getElementById('physiko-sync-badge')) return;
-    const el = document.createElement('div');
-    el.id = 'physiko-sync-badge';
-    el.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 1px 4px rgba(0,0,0,.12);font-size:12px;font-weight:600;user-select:none;';
+    if (!isDomInjectionAllowed()) return;
+    if (!document.body) return;
+    const existing = [...document.body.children].find((el) => el.dataset?.ptSyncPill === '1');
+    if (existing) {
+      paintSyncBadge();
+      return;
+    }
 
-    const statusSpan = document.createElement('span');
-    statusSpan.className = 'physiko-sync-text';
-    statusSpan.style.cursor = 'pointer';
-    statusSpan.addEventListener('click', () => cloudSync(true));
-
-    const sep = document.createElement('span');
-    sep.textContent = '·';
-    sep.style.color = '#d1d5db';
-
-    const importBtn = document.createElement('span');
-    importBtn.textContent = 'Import JSON';
-    importBtn.style.cssText = 'cursor:pointer;color:#006972;font-weight:700;';
-    importBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      importBackupJsonFile();
-    });
-
-    el.appendChild(statusSpan);
-    el.appendChild(sep);
-    el.appendChild(importBtn);
-    document.body.appendChild(el);
+    const pill = document.createElement('div');
+    pill.dataset.ptSyncPill = '1';
+    pill.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;display:inline-flex;align-items:center;padding:5px 11px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 1px 4px rgba(0,0,0,.12);font-size:12px;font-weight:600;user-select:none;cursor:pointer;';
+    pill.addEventListener('click', () => cloudSync(true));
+    document.body.appendChild(pill);
     paintSyncBadge();
   };
 
@@ -2189,6 +2183,7 @@
 
   const INSTALL_ID_KEY = 'physikomatics_install_id_v1';
   let lastHeartbeatAt = 0;
+  const scriptBootAt = Date.now();
   const getInstallId = () => {
     try {
       let id = gmReadJson(INSTALL_ID_KEY, null);
@@ -2198,10 +2193,30 @@
           : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
         gmWriteJson(INSTALL_ID_KEY, id);
       }
-      return id;
+      return String(id);
     } catch (_) {
       return '';
     }
+  };
+
+  // Sanitize characters disallowed in Firebase RTDB keys (. $ # [ ] /) while keeping readable spaces & parentheses
+  const sanitizeFirebaseKey = (raw) =>
+    String(raw || '')
+      .replace(/[.$#\[\]/\\]/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+
+  const buildNamedInstallKey = (name, device, rawInstallId) => {
+    const cleanName = sanitizeFirebaseKey(name) || 'Unknown';
+    const cleanDev = sanitizeFirebaseKey(device) || 'Unknown';
+    const shortTag = String(rawInstallId || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toLowerCase();
+    // Append a 4-char device tag only when name is Unknown so multiple unknown installs don't overwrite each other,
+    // while named users appear cleanly as "Martin Luther (Desktop)" or "Martin Luther (Mobile)".
+    if (cleanName === 'Unknown' && shortTag) {
+      return `Unknown (${cleanDev}-${shortTag})`;
+    }
+    return `${cleanName} (${cleanDev})`;
   };
 
   const getHeaderUserName = () => {
@@ -2271,6 +2286,28 @@
     }
   };
 
+  const formatLastOnlineTimestamp = (ms) => {
+    try {
+      const d = new Date(ms);
+      const now = new Date();
+      const isToday =
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+
+      if (isToday) {
+        return d.toLocaleTimeString('en-GB', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true
+        });
+      }
+      return formatHumanTimestamp(ms);
+    } catch (_) {
+      return formatHumanTimestamp(ms);
+    }
+  };
+
   const getDeviceType = () => {
     try {
       if (navigator.userAgentData && typeof navigator.userAgentData.mobile === 'boolean') {
@@ -2295,34 +2332,42 @@
   };
 
   const sendInstallHeartbeat = () => {
-    const id = getInstallId();
-    if (!id) return;
+    const rawId = getInstallId();
+    if (!rawId) return;
     const now = Date.now();
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.2';
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.3';
     const userName = getHeaderUserName();
     const prevMeta = gmReadJson('physikomatics_hb_meta_v2', {}) || {};
     const resolvedName = userName || prevMeta.userName || '';
-    const theme = getPortalTheme();
+    const rawTheme = getPortalTheme();
+    const resolvedTheme = (rawTheme && rawTheme !== 'Unknown') ? rawTheme : (prevMeta.theme && prevMeta.theme !== 'Unknown' ? prevMeta.theme : 'Unknown');
     const nameChanged = Boolean(resolvedName && prevMeta.userName !== resolvedName);
     const versionChanged = prevMeta.version !== version;
-    const themeChanged = prevMeta.theme !== theme;
+    const themeChanged = Boolean(resolvedTheme !== 'Unknown' && prevMeta.theme !== resolvedTheme);
 
     const updatedAt = (versionChanged || !prevMeta.updatedAt) ? now : prevMeta.updatedAt;
     const updatedAtText = (versionChanged || !prevMeta.updatedAtText) ? formatHumanTimestamp(updatedAt) : prevMeta.updatedAtText;
     const device = getDeviceType();
 
-    // If we still don't have a userName yet, retry every 1 minute instead of waiting 30 mins
-    const cooldownMs = resolvedName ? 30 * 60 * 1000 : 60 * 1000;
-    if (!nameChanged && !versionChanged && !themeChanged && now - lastHeartbeatAt < cooldownMs) return;
+    // Give the portal header up to 12s after page load to render the user's name
+    // before writing an initial "Unknown" record.
+    if (!resolvedName && now - scriptBootAt < 12000) return;
+
+    const dbKey = buildNamedInstallKey(resolvedName || 'Unknown', device, rawId);
+    const keyChanged = Boolean(prevMeta.dbKey && prevMeta.dbKey !== dbKey);
+
+    // Keep checking frequently (every 8s) until both name AND theme are resolved
+    const missingInfo = !resolvedName || resolvedTheme === 'Unknown';
+    const cooldownMs = missingInfo ? 8 * 1000 : 30 * 60 * 1000;
+    if (!nameChanged && !versionChanged && !themeChanged && !keyChanged && now - lastHeartbeatAt < cooldownMs) return;
 
     lastHeartbeatAt = now;
     const payload = {
-      '01_name': resolvedName || 'Unknown',
-      '02_version': version,
-      '03_lastOnline': formatHumanTimestamp(now),
-      '04_device': device,
-      '05_theme': theme,
-      '06_DateUpdated': updatedAtText,
+      '01_version': version,
+      '02_lastOnline': formatLastOnlineTimestamp(now),
+      '03_theme': resolvedTheme,
+      '04_DateUpdated': updatedAtText,
+      deviceId: rawId,
       version,
       lastSeen: now
     };
@@ -2332,11 +2377,21 @@
       version,
       updatedAt,
       updatedAtText,
-      theme
+      theme: resolvedTheme,
+      dbKey
     });
-    dbRequest('PUT', `stats/installs/${encodeKey(id)}`, payload, '?print=silent').catch((err) => {
-      console.warn('[Physiko Heartbeat] Firebase write failed:', err?.message || err);
-    });
+
+    dbRequest('PUT', `stats/installs/${encodeKey(dbKey)}`, payload, '?print=silent')
+      .then(() => {
+        // Clean up legacy UUID entry or previous Unknown/renamed key so there are no duplicate rows
+        const oldKeys = new Set([prevMeta.dbKey, rawId].filter((k) => k && k !== dbKey));
+        oldKeys.forEach((oldK) => {
+          dbRequest('DELETE', `stats/installs/${encodeKey(oldK)}`, undefined, '?print=silent').catch(() => {});
+        });
+      })
+      .catch((err) => {
+        console.warn('[Physiko Heartbeat] Firebase write failed:', err?.message || err);
+      });
   };
 
   const schedulePush = () => {
@@ -2356,8 +2411,11 @@
   // 5. MAIN ENTRY & OBSERVERS
   // =========================================================================
   const run = () => {
-    ensureSyncBadge();
-    ensureSidebarComparisonItem();
+    const domAllowed = isDomInjectionAllowed();
+    if (domAllowed) {
+      ensureSyncBadge();
+      ensureSidebarComparisonItem();
+    }
     sendInstallHeartbeat();
     const store = loadStore();
     const metaChanged = syncSubjectMetadata(store);
@@ -2366,6 +2424,7 @@
     if (metaChanged || listChanged || probeChanged) {
       saveStore(store);
     }
+    if (!domAllowed) return;
     if (comparisonViewOpen) {
       renderComparisonView();
       return;
