@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.3.3
+// @version      5.3.4
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -20,32 +20,22 @@
 (() => {
   'use strict';
 
-  // =========================================================================
-  // [PRIVATE GUARD START] — BUNDLE-FINGERPRINT GUARD (REMOVE BEFORE PUBLIC RELEASE)
-  // Blocks all DOM injection if the portal updates its main JS bundle hash,
-  // while still allowing passive read-only metadata sync & heartbeat.
-  // =========================================================================
-  const VERIFIED_BUNDLE_NAME = 'index-DEFmgng46G.js';
-  let bundleWarned = false;
+  const isInvalidUserName = (name) => {
+    const clean = String(name || '').replace(/\s+/g, ' ').trim();
+    if (!clean || clean.length < 2) return true;
+    if (/^unknown$/i.test(clean)) return true;
+    if (/\b(?:batch|ecat|mdcat|net)\b/i.test(clean)) return true;
+    return false;
+  };
+
   const isDomInjectionAllowed = () => {
-    const scripts = [...document.scripts].map((s) => s.src).filter(Boolean);
-    const mainBundle = scripts.find((src) => /\/assets\/index-[^/?#]+\.js/i.test(src));
-    if (!mainBundle) return false; // Wait until main bundle tag is confirmed
-    const fileName = mainBundle.split('/').pop().split('?')[0];
-    if (fileName !== VERIFIED_BUNDLE_NAME) {
-      if (!bundleWarned) {
-        bundleWarned = true;
-        console.warn(
-          `[Physiko Guard] Portal JS bundle changed (${VERIFIED_BUNDLE_NAME} -> ${fileName}). DOM injection paused until verified; read-only sync remains active.`
-        );
+    try {
+      if (typeof checkPortalBundleAllowed === 'function') {
+        return checkPortalBundleAllowed();
       }
-      return false;
-    }
+    } catch (_) {}
     return true;
   };
-  // =========================================================================
-  // [PRIVATE GUARD END]
-  // =========================================================================
 
   const STORAGE_KEY = 'physikomatics_chapters_v2';
   const BAR_WIDTH_PX = 250;
@@ -59,6 +49,7 @@
   const DELAY_INITIAL_RUN_MS = 600;
   const DELAY_HISTORY_NAV_MS = 900;
   const DELAY_MUTATION_DEBOUNCE_MS = 650;
+  const DELAY_HEARTBEAT_ACTIVE_MS = 5 * 60 * 1000; // Active status heartbeat interval (5 min)
   // =========================================================================
 
   let comparisonViewOpen = false;
@@ -236,6 +227,77 @@
       return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
     }
     return `rgba(0, 105, 114, ${alpha})`;
+  };
+
+  const isDarkThemeActive = () => {
+    const t = getPortalTheme().toLowerCase();
+    if (t === 'dark') return true;
+    if (t === 'light') return false;
+    return document.documentElement.classList.contains('dark') ||
+      document.body?.classList.contains('dark') ||
+      document.documentElement.getAttribute('data-theme') === 'dark';
+  };
+
+  const getComparisonPalette = (primary) => {
+    const dark = isDarkThemeActive();
+    const accent = primary;
+    return dark
+      ? {
+          dark: true,
+          accent,
+          cardBg: '#161b22',
+          subtleBg: '#1f2630',
+          headerBg: '#1c222b',
+          rowCommonBg: '#161b22',
+          rowAltBg: '#13171d',
+          rowHoverBg: '#222a36',
+          toggleHoverBg: '#26303d',
+          border: '#2d3748',
+          rowBorder: '#242c38',
+          textPrimary: '#f3f4f6',
+          textSecondary: '#d1d5db',
+          textMuted: '#9ca3af',
+          pillBg: '#222a36',
+          pillBorder: '#374151',
+          inputBg: '#161b22',
+          deltaShortBg: 'rgba(16, 185, 129, 0.14)',
+          deltaShortFg: '#34d399',
+          deltaShortBorder: 'rgba(52, 211, 153, 0.3)',
+          deltaLongBg: 'rgba(245, 158, 11, 0.14)',
+          deltaLongFg: '#fbbf24',
+          deltaLongBorder: 'rgba(251, 191, 36, 0.3)',
+          deltaNeutralBg: '#222a36',
+          deltaNeutralFg: '#9ca3af',
+          deltaNeutralBorder: '#374151'
+        }
+      : {
+          dark: false,
+          accent,
+          cardBg: '#ffffff',
+          subtleBg: '#f8fafc',
+          headerBg: '#f8fafc',
+          rowCommonBg: '#ffffff',
+          rowAltBg: '#fafbfc',
+          rowHoverBg: '#f8fafc',
+          toggleHoverBg: '#f1f5f9',
+          border: '#e5e7eb',
+          rowBorder: '#f1f5f9',
+          textPrimary: '#111827',
+          textSecondary: '#374151',
+          textMuted: '#6b7280',
+          pillBg: '#f3f4f6',
+          pillBorder: '#e5e7eb',
+          inputBg: '#ffffff',
+          deltaShortBg: '#ecfdf5',
+          deltaShortFg: '#047857',
+          deltaShortBorder: '#a7f3d0',
+          deltaLongBg: '#fffbeb',
+          deltaLongFg: '#b45309',
+          deltaLongBorder: '#fde68a',
+          deltaNeutralBg: '#f3f4f6',
+          deltaNeutralFg: '#4b5563',
+          deltaNeutralBorder: '#e5e7eb'
+        };
   };
 
   const getSubjectId = () => {
@@ -419,7 +481,8 @@
   };
 
   const applyPillStyles = (el) => {
-    const primary = getPrimaryColor();
+    const dark = isDarkThemeActive();
+    const accent = getPrimaryColor();
     el.style.display = 'inline-flex';
     el.style.alignItems = 'center';
     el.style.gap = '4px';
@@ -427,9 +490,9 @@
     el.style.borderRadius = '9999px';
     el.style.fontSize = '11px';
     el.style.fontWeight = '600';
-    el.style.backgroundColor = 'rgba(13, 110, 110, 0.12)';
-    el.style.color = primary;
-    el.style.border = '1px solid rgba(13, 110, 110, 0.28)';
+    el.style.backgroundColor = toRgba(accent, dark ? 0.18 : 0.12);
+    el.style.color = accent;
+    el.style.border = `1px solid ${toRgba(accent, dark ? 0.35 : 0.28)}`;
     el.style.fontVariantNumeric = 'tabular-nums';
   };
 
@@ -497,6 +560,7 @@
   };
 
   const attachDoneToggle = (card, lectureId, store) => {
+    const dark = isDarkThemeActive();
     const primary = getPrimaryColor();
     const row = card.querySelector('.ant-card-body > .flex') || card.querySelector('.ant-card-body');
     if (!row) return;
@@ -506,7 +570,7 @@
 
     if (!label) {
       label = document.createElement('label');
-      label.style.cssText = 'display:inline-flex;align-items:center;gap:5px;margin-left:auto;font-size:12px;color:#4b5563;cursor:pointer;user-select:none;flex-shrink:0;';
+      label.style.cssText = `display:inline-flex;align-items:center;gap:5px;margin-left:auto;font-size:12px;color:${dark ? '#d1d5db' : '#4b5563'};cursor:pointer;user-select:none;flex-shrink:0;`;
 
       cb = document.createElement('input');
       cb.type = 'checkbox';
@@ -532,6 +596,7 @@
       row.appendChild(label);
     }
 
+    label.style.color = dark ? '#d1d5db' : '#4b5563';
     cb.dataset.lectureId = lectureId;
     cb.style.accentColor = primary;
     cb.checked = Boolean(store.lectures[lectureId]?.completed);
@@ -775,10 +840,16 @@
     const chapterRows = findChapterRows();
     if (!chapterRows.length) return;
 
+    const dark = isDarkThemeActive();
     const primaryColor = getPrimaryColor();
-    const textColor = '#374151';
-    const dotColor = '#9ca3af';
-    const trackColor = '#e5e7eb';
+    const textColor = dark ? '#e5e7eb' : '#374151';
+    const dotColor = dark ? '#6b7280' : '#9ca3af';
+    const trackColor = dark ? '#2a323d' : '#e5e7eb';
+    const untimedBg = dark ? '#1f2630' : '#f3f4f6';
+    const untimedFg = dark ? '#d1d5db' : '#374151';
+    const untimedBorder = dark ? '#374151' : '#d1d5db';
+    const badgeBg = toRgba(primaryColor, dark ? 0.18 : 0.12);
+    const badgeBorder = toRgba(primaryColor, dark ? 0.35 : 0.28);
 
     const statsByChapter = new Map();
     Object.values(store.lectures).forEach((lec) => {
@@ -833,26 +904,32 @@
       const infoCol = titleEl.parentElement;
       if (infoCol) {
         // Keep the native flex row intact so Tailwind gap-x-3 between "1 Topic" and
-        // "Chapter Level Qs: 180" is never collapsed into inline text.
+        // our badges stays clean, while hiding "Chapter Level Qs: ..." to save space.
         const metaFlexRow = [...infoCol.children].find((el) =>
           el !== titleEl &&
           !el.dataset?.ptBadgeRow &&
           /topic/i.test(el.textContent || '')
         );
 
-        const totalLecBadge = expectedTotal > 0 ? `${expectedTotal} Lectures` : '0 Lectures';
-        const totalTimeBadge = allDurationsKnown
-          ? `Total: ${formatCompactDuration(st.totalSec)}`
-          : (expectedTotal > 0 ? `Timed: ${st.timedCount}/${expectedTotal}` : 'Total: —');
-
         const targetContainer = metaFlexRow || infoCol;
         if (metaFlexRow) {
+          [...metaFlexRow.children].forEach((child) => {
+            if (child.dataset?.ptBadgeRow === '1') return;
+            if (/chapter\s*level\s*qs/i.test(child.textContent || '')) {
+              child.style.display = 'none';
+            }
+          });
           metaFlexRow.style.display = 'flex';
           metaFlexRow.style.flexWrap = 'wrap';
           metaFlexRow.style.alignItems = 'center';
           metaFlexRow.style.columnGap = '12px';
           metaFlexRow.style.rowGap = '4px';
         }
+
+        const totalLecBadge = expectedTotal > 0 ? `${expectedTotal} Lectures` : '0 Lectures';
+        const totalTimeBadge = allDurationsKnown
+          ? `Total: ${formatCompactDuration(st.totalSec)}`
+          : (expectedTotal > 0 ? `Timed: ${st.timedCount}/${expectedTotal}` : 'Total: —');
 
         let badgeWrap = [...targetContainer.children].find((el) => el.dataset?.ptBadgeRow === '1');
         if (!badgeWrap) {
@@ -865,8 +942,8 @@
         }
 
         badgeWrap.innerHTML = `
-          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:rgba(13,110,110,0.12);color:${primaryColor};border:1px solid rgba(13,110,110,0.28);">${totalLecBadge}</span>
-          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:${allDurationsKnown ? 'rgba(13,110,110,0.12)' : '#f3f4f6'};color:${allDurationsKnown ? primaryColor : '#374151'};border:1px solid ${allDurationsKnown ? 'rgba(13,110,110,0.28)' : '#d1d5db'};">${totalTimeBadge}</span>
+          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:${badgeBg};color:${primaryColor};border:1px solid ${badgeBorder};">${totalLecBadge}</span>
+          <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11.5px;font-weight:700;background-color:${allDurationsKnown ? badgeBg : untimedBg};color:${allDurationsKnown ? primaryColor : untimedFg};border:1px solid ${allDurationsKnown ? badgeBorder : untimedBorder};">${totalTimeBadge}</span>
         `;
       }
 
@@ -1189,7 +1266,7 @@
     return matches;
   };
 
-  const renderChapterSearchResultsHtml = (store, primary) => {
+  const renderChapterSearchResultsHtml = (store, pal) => {
     const trimmed = chapterSearchQuery.trim();
     if (!trimmed) return '';
 
@@ -1198,23 +1275,23 @@
       const lecStr = `${item.lecCount} lec`;
       const durStr = item.totalSec > 0
         ? (item.timedCount < item.lecCount
-            ? `${formatCompactDuration(item.totalSec)} <span style="font-size:11px;color:#6b7280;font-weight:400;">(${item.timedCount}/${item.lecCount})</span>`
+            ? `${formatCompactDuration(item.totalSec)} <span style="font-size:11px;color:${pal.textMuted};font-weight:400;">(${item.timedCount}/${item.lecCount})</span>`
             : formatCompactDuration(item.totalSec))
-        : (item.lecCount > 0 ? `<span style="color:#6b7280;font-weight:400;">0/${item.lecCount} timed</span>` : '0m');
+        : (item.lecCount > 0 ? `<span style="color:${pal.textMuted};font-weight:400;">0/${item.lecCount} timed</span>` : '0m');
 
       return `
         <div style="display:inline-flex;align-items:baseline;justify-content:flex-end;gap:8px;font-variant-numeric:tabular-nums;">
-          <span style="font-size:12.5px;color:#4b5563;font-weight:500;">${lecStr}</span>
-          <span style="color:#d1d5db;">|</span>
-          <span style="font-size:13.5px;font-weight:700;color:${primary};min-width:54px;text-align:right;">${durStr}</span>
+          <span style="font-size:12.5px;color:${pal.textSecondary};font-weight:500;">${lecStr}</span>
+          <span style="color:${pal.border};">|</span>
+          <span style="font-size:13.5px;font-weight:700;color:${pal.accent};min-width:54px;text-align:right;">${durStr}</span>
         </div>
       `;
     };
 
     if (matches.length === 0) {
       return `
-        <div style="border:1px solid #e5e7eb;border-radius:12px;background:#fff;padding:18px 20px;color:#6b7280;font-size:13px;">
-          No tracked chapter matching "<strong>${escapeHtml(trimmed)}</strong>" found across any subject yet.
+        <div style="border:1px solid ${pal.border};border-radius:12px;background:${pal.cardBg};padding:18px 20px;color:${pal.textMuted};font-size:13px;">
+          No tracked chapter matching "<strong style="color:${pal.textPrimary};">${escapeHtml(trimmed)}</strong>" found across any subject yet.
         </div>
       `;
     }
@@ -1225,16 +1302,16 @@
     const rowsHtml = matches.map((m, idx) => {
       const is26 = m.batchYear === '26-27';
       const batchBadge = `
-        <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700;background:${is26 ? toRgba(primary, 0.1) : '#f3f4f6'};color:${is26 ? primary : '#374151'};border:1px solid ${is26 ? toRgba(primary, 0.25) : '#e5e7eb'};">
+        <span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700;background:${is26 ? toRgba(pal.accent, 0.14) : pal.pillBg};color:${is26 ? pal.accent : pal.textSecondary};border:1px solid ${is26 ? toRgba(pal.accent, 0.3) : pal.pillBorder};">
           ${escapeHtml(m.batchYear)}
         </span>
       `;
 
       return `
-        <tr class="physiko-comp-row" style="border-top:1px solid #f1f5f9;background:#ffffff;transition:background-color 0.15s ease;">
-          <td style="padding:11px 14px;color:#9ca3af;font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
-          <td style="padding:11px 14px;font-weight:600;color:#111827;font-size:13.5px;">${escapeHtml(m.chapterName)}</td>
-          <td style="padding:11px 14px;color:#1f2937;font-size:13px;font-weight:500;">${escapeHtml(m.subjectTitle)}</td>
+        <tr class="physiko-comp-row" style="border-top:1px solid ${pal.rowBorder};background:${pal.rowCommonBg};transition:background-color 0.15s ease;">
+          <td style="padding:11px 14px;color:${pal.textMuted};font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
+          <td style="padding:11px 14px;font-weight:600;color:${pal.textPrimary};font-size:13.5px;">${escapeHtml(m.chapterName)}</td>
+          <td style="padding:11px 14px;color:${pal.textSecondary};font-size:13px;font-weight:500;">${escapeHtml(m.subjectTitle)}</td>
           <td style="padding:11px 12px;text-align:center;white-space:nowrap;">${batchBadge}</td>
           <td style="padding:11px 16px;text-align:right;white-space:nowrap;">${formatSearchMetric(m)}</td>
         </tr>
@@ -1242,24 +1319,24 @@
     }).join('');
 
     return `
-      <div id="physiko-chapter-search-card" style="border:1px solid ${toRgba(primary, 0.28)};border-radius:12px;background:#fff;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.04);">
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:${toRgba(primary, 0.05)};border-bottom:1px solid #e5e7eb;">
+      <div id="physiko-chapter-search-card" style="border:1px solid ${toRgba(pal.accent, 0.35)};border-radius:12px;background:${pal.cardBg};overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,${pal.dark ? '0.25' : '0.04'});">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:${toRgba(pal.accent, pal.dark ? 0.1 : 0.05)};border-bottom:1px solid ${pal.border};">
           <div>
-            <div style="font-size:15px;font-weight:700;color:#111827;">Chapter Search: "${escapeHtml(trimmed)}"</div>
-            <div style="font-size:12px;color:#6b7280;margin-top:2px;">
+            <div style="font-size:15px;font-weight:700;color:${pal.textPrimary};">Chapter Search: "${escapeHtml(trimmed)}"</div>
+            <div style="font-size:12px;color:${pal.textMuted};margin-top:2px;">
               Found in ${matches.length} subject/batch entry${matches.length === 1 ? '' : ' entries'} across all teachers
             </div>
           </div>
-          <div style="display:inline-flex;align-items:center;gap:8px;padding:4px 10px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;font-size:12px;font-weight:600;color:#374151;font-variant-numeric:tabular-nums;">
+          <div style="display:inline-flex;align-items:center;gap:8px;padding:4px 10px;border-radius:9999px;background:${pal.pillBg};border:1px solid ${pal.pillBorder};font-size:12px;font-weight:600;color:${pal.textSecondary};font-variant-numeric:tabular-nums;">
             <span>${totalSearchLec} total lec</span>
-            <span style="color:#d1d5db;">·</span>
-            <span style="color:${primary};">${formatCompactDuration(totalSearchSec)} combined</span>
+            <span style="color:${pal.border};">·</span>
+            <span style="color:${pal.accent};">${formatCompactDuration(totalSearchSec)} combined</span>
           </div>
         </div>
         <div style="overflow-x:auto;">
           <table style="width:100%;border-collapse:collapse;font-size:13px;text-align:left;">
             <thead>
-              <tr style="background:#f8fafc;color:#4b5563;border-bottom:1px solid #e5e7eb;">
+              <tr style="background:${pal.headerBg};color:${pal.textSecondary};border-bottom:1px solid ${pal.border};">
                 <th style="padding:10px 14px;width:44px;text-align:center;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">#</th>
                 <th style="padding:10px 14px;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Matched Chapter</th>
                 <th style="padding:10px 14px;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Teacher / Subject</th>
@@ -1291,6 +1368,7 @@
     mainEl.dataset.physikoComparisonOpen = '1';
     const store = loadStore();
     const primary = getPrimaryColor();
+    const pal = getComparisonPalette(primary);
     const pairs = buildComparisonPairs(store);
 
     if (pairs.length > 0 && !hasInitializedDefaultAccordion) {
@@ -1318,26 +1396,26 @@
 
     const formatCell = (stat) => {
       if (!stat) {
-        return `<span style="color:#9ca3af;font-weight:400;">—</span>`;
+        return `<span style="color:${pal.textMuted};font-weight:400;">—</span>`;
       }
       const lecStr = `${stat.lecCount} lec`;
       const durStr = stat.totalSec > 0
         ? (stat.timedCount < stat.lecCount
-            ? `${formatCompactDuration(stat.totalSec)} <span style="font-size:11px;color:#6b7280;font-weight:400;">(${stat.timedCount}/${stat.lecCount})</span>`
+            ? `${formatCompactDuration(stat.totalSec)} <span style="font-size:11px;color:${pal.textMuted};font-weight:400;">(${stat.timedCount}/${stat.lecCount})</span>`
             : formatCompactDuration(stat.totalSec))
-        : (stat.lecCount > 0 ? `<span style="color:#6b7280;font-weight:400;">0/${stat.lecCount} timed</span>` : '0m');
+        : (stat.lecCount > 0 ? `<span style="color:${pal.textMuted};font-weight:400;">0/${stat.lecCount} timed</span>` : '0m');
       return `
         <div style="display:inline-flex;align-items:baseline;justify-content:flex-end;gap:8px;">
-          <span style="font-size:12.5px;color:#4b5563;font-weight:500;">${lecStr}</span>
-          <span style="color:#d1d5db;">|</span>
-          <span style="font-size:13px;font-weight:700;color:${primary};min-width:52px;text-align:right;">${durStr}</span>
+          <span style="font-size:12.5px;color:${pal.textSecondary};font-weight:500;">${lecStr}</span>
+          <span style="color:${pal.border};">|</span>
+          <span style="font-size:13px;font-weight:700;color:${pal.accent};min-width:52px;text-align:right;">${durStr}</span>
         </div>
       `;
     };
 
     const formatDeltaCell = (oldStat, currStat) => {
       if (!oldStat || !currStat) {
-        return `<span style="color:#9ca3af;font-size:12px;">—</span>`;
+        return `<span style="color:${pal.textMuted};font-size:12px;">—</span>`;
       }
       const dLec = currStat.lecCount - oldStat.lecCount;
       const dSec = currStat.totalSec - oldStat.totalSec;
@@ -1345,9 +1423,9 @@
       const durPart = (oldStat.totalSec > 0 || currStat.totalSec > 0) ? formatSignedDurationDelta(dSec) : '0m';
       const isShorter = dSec < 0 || (dSec === 0 && dLec < 0);
       const isLonger = dSec > 0 || (dSec === 0 && dLec > 0);
-      const bg = isShorter ? '#ecfdf5' : isLonger ? '#fffbeb' : '#f3f4f6';
-      const fg = isShorter ? '#047857' : isLonger ? '#b45309' : '#4b5563';
-      const border = isShorter ? '#a7f3d0' : isLonger ? '#fde68a' : '#e5e7eb';
+      const bg = isShorter ? pal.deltaShortBg : isLonger ? pal.deltaLongBg : pal.deltaNeutralBg;
+      const fg = isShorter ? pal.deltaShortFg : isLonger ? pal.deltaLongFg : pal.deltaNeutralFg;
+      const border = isShorter ? pal.deltaShortBorder : isLonger ? pal.deltaLongBorder : pal.deltaNeutralBorder;
 
       return `
         <span style="display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:9999px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;background:${bg};color:${fg};border:1px solid ${border};">
@@ -1360,8 +1438,8 @@
 
     const cardsHtml = pairs.length === 0
       ? `
-        <div style="padding:28px;border-radius:12px;border:1px solid #e5e7eb;background:#fff;color:#4b5563;font-size:13.5px;line-height:1.6;">
-          No course comparison data recorded yet. Visit any <strong>25-26</strong> and <strong>26-27</strong> subject pages to populate chapter counts and lecture durations.
+        <div style="padding:28px;border-radius:12px;border:1px solid ${pal.border};background:${pal.cardBg};color:${pal.textSecondary};font-size:13.5px;line-height:1.6;">
+          No course comparison data recorded yet. Visit any <strong style="color:${pal.textPrimary};">25-26</strong> and <strong style="color:${pal.textPrimary};">26-27</strong> subject pages to populate chapter counts and lecture durations.
         </div>
       `
       : pairs.map((pair) => {
@@ -1397,13 +1475,13 @@
 
           const rowsHtml = pair.rows.map((r, idx) => {
             const statusDot = r.isCommon
-              ? `<span title="Present in both batches" style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${primary};flex-shrink:0;"></span>`
-              : `<span title="${r.curr ? '26-27 Only' : '25-26 Only'}" style="display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:#f3f4f6;color:#6b7280;flex-shrink:0;">${r.curr ? '26-27' : '25-26'}</span>`;
+              ? `<span title="Present in both batches" style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${pal.accent};flex-shrink:0;"></span>`
+              : `<span title="${r.curr ? '26-27 Only' : '25-26 Only'}" style="display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:${pal.pillBg};color:${pal.textMuted};border:1px solid ${pal.pillBorder};flex-shrink:0;">${r.curr ? '26-27' : '25-26'}</span>`;
 
             return `
-              <tr class="physiko-comp-row" style="border-top:1px solid #f1f5f9;background:${r.isCommon ? '#ffffff' : '#fafbfc'};transition:background-color 0.15s ease;">
-                <td style="padding:11px 14px;color:#9ca3af;font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
-                <td style="padding:11px 14px;font-weight:600;color:#111827;font-size:13.5px;">
+              <tr class="physiko-comp-row" style="border-top:1px solid ${pal.rowBorder};background:${r.isCommon ? pal.rowCommonBg : pal.rowAltBg};transition:background-color 0.15s ease;">
+                <td style="padding:11px 14px;color:${pal.textMuted};font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
+                <td style="padding:11px 14px;font-weight:600;color:${pal.textPrimary};font-size:13.5px;">
                   <div style="display:flex;align-items:center;gap:9px;">
                     ${statusDot}
                     <span>${escapeHtml(r.chapterName)}</span>
@@ -1417,49 +1495,49 @@
           }).join('');
 
           return `
-            <div class="physiko-comp-card" data-base-key="${escapeHtml(pair.baseKey)}" style="border:1px solid #e5e7eb;border-radius:12px;background:#fff;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.03);">
-              <button type="button" class="physiko-comp-toggle" data-base-key="${escapeHtml(pair.baseKey)}" style="width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding:15px 18px;background:${isOpen ? '#f8fafc' : '#ffffff'};border:none;cursor:pointer;text-align:left;transition:background-color 0.15s ease;">
+            <div class="physiko-comp-card" data-base-key="${escapeHtml(pair.baseKey)}" style="border:1px solid ${pal.border};border-radius:12px;background:${pal.cardBg};overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,${pal.dark ? '0.25' : '0.03'});">
+              <button type="button" class="physiko-comp-toggle" data-base-key="${escapeHtml(pair.baseKey)}" style="width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding:15px 18px;background:${isOpen ? pal.subtleBg : pal.cardBg};border:none;cursor:pointer;text-align:left;transition:background-color 0.15s ease;">
                 <div style="display:flex;align-items:center;gap:12px;min-width:0;">
-                  <span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:${toRgba(primary, 0.1)};color:${primary};font-weight:700;font-size:12px;flex-shrink:0;">
+                  <span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:${toRgba(pal.accent, 0.14)};color:${pal.accent};font-weight:700;font-size:12px;flex-shrink:0;">
                     ${isOpen ? '▾' : '▸'}
                   </span>
                   <div style="min-width:0;">
-                    <div style="font-size:15.5px;font-weight:700;color:#111827;letter-spacing:-0.01em;">${escapeHtml(pair.baseTitle)}</div>
-                    <div style="font-size:12px;color:#6b7280;margin-top:2px;">
+                    <div style="font-size:15.5px;font-weight:700;color:${pal.textPrimary};letter-spacing:-0.01em;">${escapeHtml(pair.baseTitle)}</div>
+                    <div style="font-size:12px;color:${pal.textMuted};margin-top:2px;">
                       ${pair.commonCount} common chapter${pair.commonCount === 1 ? '' : 's'} · ${pair.rows.length} total tracked
                     </div>
                   </div>
                 </div>
                 <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;font-variant-numeric:tabular-nums;">
-                  <span style="padding:4px 10px;border-radius:9999px;background:#f3f4f6;color:#374151;border:1px solid #e5e7eb;font-weight:600;">
+                  <span style="padding:4px 10px;border-radius:9999px;background:${pal.pillBg};color:${pal.textSecondary};border:1px solid ${pal.pillBorder};font-weight:600;">
                     25–26: ${sumOldLec} lec · ${formatCompactDuration(sumOldSec)}
                   </span>
-                  <span style="padding:4px 10px;border-radius:9999px;background:${toRgba(primary, 0.1)};color:${primary};border:1px solid ${toRgba(primary, 0.25)};font-weight:600;">
+                  <span style="padding:4px 10px;border-radius:9999px;background:${toRgba(pal.accent, 0.14)};color:${pal.accent};border:1px solid ${toRgba(pal.accent, 0.3)};font-weight:600;">
                     26–27: ${sumCurrLec} lec · ${formatCompactDuration(sumCurrSec)}
                   </span>
                 </div>
               </button>
 
-              <div style="display:${isOpen ? 'block' : 'none'};overflow-x:auto;border-top:1px solid #e5e7eb;">
+              <div style="display:${isOpen ? 'block' : 'none'};overflow-x:auto;border-top:1px solid ${pal.border};">
                 <table style="width:100%;border-collapse:collapse;font-size:13px;text-align:left;">
                   <thead>
-                    <tr style="background:#f8fafc;color:#4b5563;border-bottom:1px solid #e5e7eb;">
+                    <tr style="background:${pal.headerBg};color:${pal.textSecondary};border-bottom:1px solid ${pal.border};">
                       <th style="padding:11px 14px;width:44px;text-align:center;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">#</th>
                       <th style="padding:11px 14px;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
                         <div>Chapter</div>
-                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:#9ca3af;margin-top:2px;">Common chapters pinned first</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:${pal.textMuted};margin-top:2px;">Common chapters pinned first</div>
                       </th>
                       <th style="padding:11px 16px;text-align:right;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
                         <div>2025–26 Batch</div>
-                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:#6b7280;margin-top:2px;">${escapeHtml(oldLabel)}</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:${pal.textMuted};margin-top:2px;">${escapeHtml(oldLabel)}</div>
                       </th>
                       <th style="padding:11px 16px;text-align:right;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
                         <div>2026–27 Batch</div>
-                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:${primary};margin-top:2px;">${escapeHtml(currLabel)}</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:${pal.accent};margin-top:2px;">${escapeHtml(currLabel)}</div>
                       </th>
                       <th style="padding:11px 16px;text-align:right;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
                         <div>Difference</div>
-                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:#9ca3af;margin-top:2px;">26–27 vs 25–26</div>
+                        <div style="font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:${pal.textMuted};margin-top:2px;">26–27 vs 25–26</div>
                       </th>
                     </tr>
                   </thead>
@@ -1468,16 +1546,16 @@
                   </tbody>
                   <tfoot>
                     ${pair.commonCount > 0 ? `
-                    <tr style="border-top:2px solid #e5e7eb;background:${toRgba(primary, 0.05)};font-weight:600;font-variant-numeric:tabular-nums;">
+                    <tr style="border-top:2px solid ${pal.border};background:${toRgba(pal.accent, pal.dark ? 0.1 : 0.05)};font-weight:600;font-variant-numeric:tabular-nums;">
                       <td style="padding:11px 14px;"></td>
-                      <td style="padding:11px 14px;color:${primary};font-size:13px;">Common Chapters Subtotal (${pair.commonCount})</td>
+                      <td style="padding:11px 14px;color:${pal.accent};font-size:13px;">Common Chapters Subtotal (${pair.commonCount})</td>
                       <td style="padding:11px 16px;text-align:right;">${formatCell({ lecCount: commonOldLec, totalSec: commonOldSec, timedCount: commonOldLec })}</td>
                       <td style="padding:11px 16px;text-align:right;">${formatCell({ lecCount: commonCurrLec, totalSec: commonCurrSec, timedCount: commonCurrLec })}</td>
                       <td style="padding:11px 16px;text-align:right;">${formatDeltaCell({ lecCount: commonOldLec, totalSec: commonOldSec }, { lecCount: commonCurrLec, totalSec: commonCurrSec })}</td>
                     </tr>` : ''}
-                    <tr style="border-top:1px solid #e5e7eb;background:#f8fafc;font-weight:700;font-variant-numeric:tabular-nums;">
+                    <tr style="border-top:1px solid ${pal.border};background:${pal.headerBg};font-weight:700;font-variant-numeric:tabular-nums;">
                       <td style="padding:12px 14px;"></td>
-                      <td style="padding:12px 14px;color:#111827;font-size:13.5px;">All Tracked Chapters Total</td>
+                      <td style="padding:12px 14px;color:${pal.textPrimary};font-size:13.5px;">All Tracked Chapters Total</td>
                       <td style="padding:12px 16px;text-align:right;">${formatCell({ lecCount: sumOldLec, totalSec: sumOldSec, timedCount: sumOldLec })}</td>
                       <td style="padding:12px 16px;text-align:right;">${formatCell({ lecCount: sumCurrLec, totalSec: sumCurrSec, timedCount: sumCurrLec })}</td>
                       <td style="padding:12px 16px;text-align:right;">${formatDeltaCell({ lecCount: sumOldLec, totalSec: sumOldSec }, { lecCount: sumCurrLec, totalSec: sumCurrSec })}</td>
@@ -1499,33 +1577,36 @@
           font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         }
         .physiko-comp-row:hover {
-          background-color: #f8fafc !important;
+          background-color: ${pal.rowHoverBg} !important;
         }
         .physiko-comp-toggle:hover {
-          background-color: #f1f5f9 !important;
+          background-color: ${pal.toggleHoverBg} !important;
+        }
+        #pt-chapter-search-input::placeholder {
+          color: ${pal.textMuted};
         }
       </style>
       <div class="pt-comp-wrap">
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:4px;width:100%;">
         <div>
-          <h1 style="margin:0;font-size:21px;font-weight:700;color:#111827;letter-spacing:-0.01em;">Batch Comparison (2025–26 vs 2026–27)</h1>
-          <div style="font-size:13px;color:#6b7280;margin-top:3px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+          <h1 style="margin:0;font-size:21px;font-weight:700;color:${pal.textPrimary};letter-spacing:-0.01em;">Batch Comparison (2025–26 vs 2026–27)</h1>
+          <div style="font-size:13px;color:${pal.textMuted};margin-top:3px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
             <span>Side-by-side lecture count &amp; duration comparison</span>
-            <span style="color:#d1d5db;">•</span>
-            <span style="display:inline-flex;align-items:center;gap:5px;"><span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${primary};"></span> Common chapter</span>
+            <span style="color:${pal.border};">•</span>
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span style="display:inline-block;width:7px;height:7px;border-radius:9999px;background:${pal.accent};"></span> Common chapter</span>
           </div>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;">
           ${pairs.length > 0 ? `
-            <button type="button" id="pt-comp-expand-all" style="padding:6px 12px;border-radius:7px;border:1px solid #d1d5db;background:#fff;color:#374151;font-size:12px;font-weight:600;cursor:pointer;">Expand All</button>
-            <button type="button" id="pt-comp-collapse-all" style="padding:6px 12px;border-radius:7px;border:1px solid #d1d5db;background:#fff;color:#374151;font-size:12px;font-weight:600;cursor:pointer;">Collapse All</button>
+            <button type="button" id="pt-comp-expand-all" style="padding:6px 12px;border-radius:7px;border:1px solid ${pal.border};background:${pal.cardBg};color:${pal.textSecondary};font-size:12px;font-weight:600;cursor:pointer;">Expand All</button>
+            <button type="button" id="pt-comp-collapse-all" style="padding:6px 12px;border-radius:7px;border:1px solid ${pal.border};background:${pal.cardBg};color:${pal.textSecondary};font-size:12px;font-weight:600;cursor:pointer;">Collapse All</button>
           ` : ''}
-          <button type="button" id="pt-comp-close" style="padding:6px 12px;border-radius:7px;border:1px solid ${toRgba(primary, 0.3)};background:${toRgba(primary, 0.1)};color:${primary};font-size:12px;font-weight:600;cursor:pointer;">Back to Portal</button>
+          <button type="button" id="pt-comp-close" style="padding:6px 12px;border-radius:7px;border:1px solid ${toRgba(pal.accent, 0.35)};background:${toRgba(pal.accent, 0.14)};color:${pal.accent};font-size:12px;font-weight:600;cursor:pointer;">Back to Portal</button>
         </div>
       </div>
 
-      <div style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:10px;border:1px solid #d1d5db;background:#fff;width:100%;box-sizing:border-box;">
-        <svg viewBox="64 64 896 896" width="15" height="15" fill="#9ca3af" aria-hidden="true" style="flex-shrink:0;">
+      <div style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:10px;border:1px solid ${pal.border};background:${pal.inputBg};width:100%;box-sizing:border-box;">
+        <svg viewBox="64 64 896 896" width="15" height="15" fill="${pal.textMuted}" aria-hidden="true" style="flex-shrink:0;">
           <path d="M909.6 854.5L649.9 594.8C690.2 542.7 712 479 712 412c0-80.2-31.3-155.4-87.9-212.1-56.6-56.7-132-87.9-212.1-87.9s-155.5 31.3-212.1 87.9C143.2 256.5 112 331.8 112 412c0 80.1 31.3 155.5 87.9 212.1C256.5 680.8 331.8 712 412 712c67 0 130.6-21.8 182.7-62l259.7 259.6a8.2 8.2 0 0011.6 0l43.6-43.5a8.2 8.2 0 000-11.6zM570.4 570.4C528 612.7 471.8 636 412 636s-116-23.3-158.4-65.6C211.3 528 188 471.8 188 412s23.3-116.1 65.6-158.4C296 211.3 352.2 188 412 188s116.1 23.2 158.4 65.6S636 352.2 636 412s-23.3 116.1-65.6 158.4z"></path>
         </svg>
         <input
@@ -1533,14 +1614,14 @@
           id="pt-chapter-search-input"
           value="${escapeHtml(chapterSearchDraft)}"
           placeholder="Search any chapter across all teachers & batches (e.g., Conic Sections) and press Enter..."
-          style="flex:1;width:100%;min-width:240px;border:none;outline:none;font-size:13.5px;color:#111827;background:transparent;"
+          style="flex:1;width:100%;min-width:240px;border:none;outline:none;font-size:13.5px;color:${pal.textPrimary};background:transparent;"
         />
         <button type="button" id="pt-chapter-search-submit" style="padding:6px 14px;border-radius:7px;border:1px solid ${primary};background:${primary};color:#fff;font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Search</button>
-        <button type="button" id="pt-chapter-search-clear" style="display:${(chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none'};padding:6px 11px;border-radius:7px;border:1px solid #e5e7eb;background:#f9fafb;color:#4b5563;font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Clear</button>
+        <button type="button" id="pt-chapter-search-clear" style="display:${(chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none'};padding:6px 11px;border-radius:7px;border:1px solid ${pal.border};background:${pal.pillBg};color:${pal.textSecondary};font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Clear</button>
       </div>
 
       <div id="physiko-search-results-container" style="width:100%;">
-        ${renderChapterSearchResultsHtml(store, primary)}
+        ${renderChapterSearchResultsHtml(store, pal)}
       </div>
 
       <div style="display:flex;flex-direction:column;gap:14px;width:100%;">
@@ -1726,7 +1807,7 @@
   const asStr = (v, max = 400) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '');
 
   // Firebase keys cannot contain . $ # [ ] /  so every key is percent-encoded.
-  const encodeKey = (raw) => encodeURIComponent(String(raw)).replace(/\./g, '%2E');
+  const encodeKey = (raw) => encodeURIComponent(String(raw));
 
   const dbRequest = (method, path, body, query = '') => new Promise((resolve, reject) => {
     const url = `${FIREBASE_DB_URL.replace(/\/+$/, '')}/${path}.json${query}`;
@@ -2103,11 +2184,15 @@
   const paintSyncBadge = () => {
     const pill = [...document.body.children].find((el) => el.dataset?.ptSyncPill === '1');
     if (!pill) return;
+    const dark = isDarkThemeActive();
+    pill.style.backgroundColor = dark ? '#161b22' : '#ffffff';
+    pill.style.borderColor = dark ? '#2d3748' : '#e5e7eb';
+    pill.style.boxShadow = dark ? '0 2px 8px rgba(0,0,0,.45)' : '0 1px 4px rgba(0,0,0,.12)';
     const map = {
-      idle: ['☁ Sync', '#6b7280'],
-      syncing: ['☁ Syncing…', '#6b7280'],
-      ok: ['☁ Synced', '#047857'],
-      error: ['☁ Sync failed', '#b91c1c']
+      idle: ['☁ Sync', dark ? '#9ca3af' : '#6b7280'],
+      syncing: ['☁ Syncing…', dark ? '#9ca3af' : '#6b7280'],
+      ok: ['☁ Synced', dark ? '#34d399' : '#047857'],
+      error: ['☁ Sync failed', dark ? '#f87171' : '#b91c1c']
     };
     const [label, color] = map[syncStatus.state] || map.idle;
     if (pill.textContent !== label) pill.textContent = label;
@@ -2199,24 +2284,20 @@
     }
   };
 
-  // Sanitize characters disallowed in Firebase RTDB keys (. $ # [ ] /) while keeping readable spaces & parentheses
+  // Sanitize characters disallowed in Firebase RTDB keys (. $ # [ ] /)
   const sanitizeFirebaseKey = (raw) =>
     String(raw || '')
-      .replace(/[.$#\[\]/\\]/g, '-')
+      .replace(/\./g, '_')
+      .replace(/[$#\[\]/\\]/g, '-')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 140);
 
-  const buildNamedInstallKey = (name, device, rawInstallId) => {
+  const buildNamedInstallKey = (name, device, version) => {
     const cleanName = sanitizeFirebaseKey(name) || 'Unknown';
     const cleanDev = sanitizeFirebaseKey(device) || 'Unknown';
-    const shortTag = String(rawInstallId || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toLowerCase();
-    // Append a 4-char device tag only when name is Unknown so multiple unknown installs don't overwrite each other,
-    // while named users appear cleanly as "Martin Luther (Desktop)" or "Martin Luther (Mobile)".
-    if (cleanName === 'Unknown' && shortTag) {
-      return `Unknown (${cleanDev}-${shortTag})`;
-    }
-    return `${cleanName} (${cleanDev})`;
+    const cleanVer = sanitizeFirebaseKey(version);
+    return cleanVer ? `${cleanName} (${cleanDev} - v${cleanVer})` : `${cleanName} (${cleanDev})`;
   };
 
   const getHeaderUserName = () => {
@@ -2224,47 +2305,32 @@
       const header = document.querySelector('header.ant-layout-header, header');
       if (!header) return '';
 
-      // 1. Look for dropdown trigger containing Roll no / user profile info
-      const triggers = [...header.querySelectorAll('.ant-dropdown-trigger, [role="button"], button')];
-      for (const trig of triggers) {
-        const rawText = (trig.innerText || trig.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!rawText) continue;
+      // Target only the user profile trigger/block in the header that contains "(Roll no: ...)"
+      const candidates = [...header.querySelectorAll('.ant-dropdown-trigger, [role="button"], button, div, span')];
+      for (const el of candidates) {
+        if (el.closest('.anticon') || el.closest('svg')) continue;
+        const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!rawText || rawText.length > 140) continue;
+        if (!/\(\s*roll\s*no\s*:/i.test(rawText)) continue;
 
-        if (/roll\s*no/i.test(rawText)) {
-          const typographies = [...trig.querySelectorAll('.ant-typography, span, strong')].filter(
-            (el) =>
-              el.children.length === 0 &&
-              !el.closest('.anticon') &&
-              !/roll\s*no/i.test(el.textContent || '') &&
-              !/\bdown\b/i.test(el.getAttribute('aria-label') || '')
-          );
-          if (typographies.length > 0) {
-            const candidate = typographies[0].textContent.replace(/\s+/g, ' ').trim();
-            if (candidate && candidate.length >= 2 && candidate.length <= 120) {
-              return candidate.slice(0, 120);
-            }
-          }
+        // Ignore batch selector titles
+        if (/\bbatch\b/i.test(rawText)) continue;
 
-          // Fallback: strip "(Roll no: ...)" from combined string
-          const cleaned = rawText
-            .replace(/\(?\s*roll\s*no\s*:[^)]*\)?/gi, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-          if (cleaned && cleaned.length >= 2 && cleaned.length <= 120) {
-            return cleaned.slice(0, 120);
-          }
+        // Prefer the primary name span before the secondary "(Roll no: ...)" span
+        const primarySpan = [...el.querySelectorAll('span, strong')]
+          .find((sp) => {
+            if (sp.children.length > 0 || sp.closest('.anticon')) return false;
+            const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
+            return t.length >= 2 && !/roll\s*no/i.test(t) && !/^\(.*\)$/.test(t);
+          });
+
+        if (primarySpan) {
+          return primarySpan.textContent.replace(/\s+/g, ' ').trim().slice(0, 120);
         }
-      }
 
-      // 2. Fallback: rightmost dropdown trigger in header that carries text (for accounts without Roll no shown)
-      for (let i = triggers.length - 1; i >= 0; i--) {
-        const trig = triggers[i];
-        const rawText = (trig.innerText || trig.textContent || '')
-          .replace(/\(?\s*roll\s*no\s*:[^)]*\)?/gi, '')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (rawText && rawText.length >= 2 && rawText.length <= 120 && !/batch|ecat|mdcat|net/i.test(rawText)) {
-          return rawText.slice(0, 120);
+        const stripped = rawText.replace(/\(\s*roll\s*no\s*:[^)]*\)/gi, '').replace(/\s+/g, ' ').trim();
+        if (stripped && stripped.length >= 2) {
+          return stripped.slice(0, 120);
         }
       }
     } catch (_) {}
@@ -2331,17 +2397,24 @@
     return 'Unknown';
   };
 
-  const sendInstallHeartbeat = () => {
+  const sendInstallHeartbeat = (forceOffline = false) => {
     const rawId = getInstallId();
     if (!rawId) return;
     const now = Date.now();
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.3';
-    const userName = getHeaderUserName();
+
+    // Wait 20 seconds after portal load so auth & header user profile have settled
+    if (!forceOffline && now - scriptBootAt < 20000) return;
+
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.4';
+    const liveName = getHeaderUserName();
     const prevMeta = gmReadJson('physikomatics_hb_meta_v2', {}) || {};
-    const resolvedName = userName || prevMeta.userName || '';
+    const cachedName = !isInvalidUserName(prevMeta.userName) ? prevMeta.userName : '';
+    const resolvedName = !isInvalidUserName(liveName) ? liveName : cachedName;
+    const hasVerifiedName = !isInvalidUserName(resolvedName);
+
     const rawTheme = getPortalTheme();
     const resolvedTheme = (rawTheme && rawTheme !== 'Unknown') ? rawTheme : (prevMeta.theme && prevMeta.theme !== 'Unknown' ? prevMeta.theme : 'Unknown');
-    const nameChanged = Boolean(resolvedName && prevMeta.userName !== resolvedName);
+    const nameChanged = Boolean(hasVerifiedName && prevMeta.userName !== resolvedName);
     const versionChanged = prevMeta.version !== version;
     const themeChanged = Boolean(resolvedTheme !== 'Unknown' && prevMeta.theme !== resolvedTheme);
 
@@ -2349,28 +2422,39 @@
     const updatedAtText = (versionChanged || !prevMeta.updatedAtText) ? formatHumanTimestamp(updatedAt) : prevMeta.updatedAtText;
     const device = getDeviceType();
 
-    // Give the portal header up to 12s after page load to render the user's name
-    // before writing an initial "Unknown" record.
-    if (!resolvedName && now - scriptBootAt < 12000) return;
-
-    const dbKey = buildNamedInstallKey(resolvedName || 'Unknown', device, rawId);
+    // Keep UUID as key until a valid name is captured; only promote to "Name (Device - vX.Y.Z)" once verified
+    const dbKey = hasVerifiedName ? buildNamedInstallKey(resolvedName, device, version) : rawId;
     const keyChanged = Boolean(prevMeta.dbKey && prevMeta.dbKey !== dbKey);
 
-    // Keep checking frequently (every 8s) until both name AND theme are resolved
-    const missingInfo = !resolvedName || resolvedTheme === 'Unknown';
-    const cooldownMs = missingInfo ? 8 * 1000 : 30 * 60 * 1000;
-    if (!nameChanged && !versionChanged && !themeChanged && !keyChanged && now - lastHeartbeatAt < cooldownMs) return;
+    const isOnline = !forceOffline && !document.hidden;
+    const statusText = isOnline ? 'Online' : `Last seen: ${formatLastOnlineTimestamp(now)}`;
+    const statusChanged = prevMeta.statusText !== statusText;
+
+    // Poll every 15s while name is still Unknown/invalid; once verified, check every DELAY_HEARTBEAT_ACTIVE_MS
+    const cooldownMs = !hasVerifiedName ? 15 * 1000 : DELAY_HEARTBEAT_ACTIVE_MS;
+    if (!forceOffline && !statusChanged && !nameChanged && !versionChanged && !themeChanged && !keyChanged && now - lastHeartbeatAt < cooldownMs) return;
 
     lastHeartbeatAt = now;
-    const payload = {
-      '01_version': version,
-      '02_lastOnline': formatLastOnlineTimestamp(now),
-      '03_theme': resolvedTheme,
-      '04_DateUpdated': updatedAtText,
-      deviceId: rawId,
-      version,
-      lastSeen: now
-    };
+    const payload = hasVerifiedName
+      ? {
+          '01_status': statusText,
+          '02_theme': resolvedTheme,
+          '03_DateUpdated': updatedAtText,
+          deviceId: rawId,
+          version,
+          lastSeen: now
+        }
+      : {
+          '01_name': 'Unknown',
+          '02_device': device,
+          '03_version': version,
+          '04_status': statusText,
+          '05_theme': resolvedTheme,
+          '06_DateUpdated': updatedAtText,
+          deviceId: rawId,
+          version,
+          lastSeen: now
+        };
 
     gmWriteJson('physikomatics_hb_meta_v2', {
       userName: resolvedName,
@@ -2378,16 +2462,32 @@
       updatedAt,
       updatedAtText,
       theme: resolvedTheme,
-      dbKey
+      dbKey,
+      statusText
     });
+
+    if (forceOffline) {
+      try {
+        fetch(`${FIREBASE_DB_URL.replace(/\/+$/, '')}/stats/installs/${encodeKey(dbKey)}.json?print=silent`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true
+        }).catch(() => {});
+      } catch (_) {}
+      return;
+    }
 
     dbRequest('PUT', `stats/installs/${encodeKey(dbKey)}`, payload, '?print=silent')
       .then(() => {
-        // Clean up legacy UUID entry or previous Unknown/renamed key so there are no duplicate rows
-        const oldKeys = new Set([prevMeta.dbKey, rawId].filter((k) => k && k !== dbKey));
-        oldKeys.forEach((oldK) => {
-          dbRequest('DELETE', `stats/installs/${encodeKey(oldK)}`, undefined, '?print=silent').catch(() => {});
-        });
+        // Once promoted to "Name (Device - vX.Y.Z)", remove any previous key (UUID, old version key, or un-versioned key)
+        if (hasVerifiedName) {
+          const legacyUnversionedKey = `${sanitizeFirebaseKey(resolvedName)} (${sanitizeFirebaseKey(device)})`;
+          const oldKeys = new Set([prevMeta.dbKey, rawId, legacyUnversionedKey].filter((k) => k && k !== dbKey));
+          oldKeys.forEach((oldK) => {
+            dbRequest('DELETE', `stats/installs/${encodeKey(oldK)}`, undefined, '?print=silent').catch(() => {});
+          });
+        }
       })
       .catch((err) => {
         console.warn('[Physiko Heartbeat] Firebase write failed:', err?.message || err);
@@ -2404,8 +2504,25 @@
     GM_registerMenuCommand('Physikomatics: import JSON & upload to cloud', () => importBackupJsonFile());
   }
 
-  setInterval(() => { if (!document.hidden) cloudSync(true); }, SYNC_PULL_INTERVAL_MS);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) cloudSync(false); });
+  setInterval(() => {
+    if (!document.hidden) {
+      cloudSync(true);
+      sendInstallHeartbeat(false);
+    }
+  }, SYNC_PULL_INTERVAL_MS);
+  setInterval(() => {
+    if (!document.hidden) sendInstallHeartbeat(false);
+  }, DELAY_HEARTBEAT_ACTIVE_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      sendInstallHeartbeat(true);
+    } else {
+      sendInstallHeartbeat(false);
+      cloudSync(false);
+    }
+  });
+  window.addEventListener('pagehide', () => sendInstallHeartbeat(true));
+  window.addEventListener('beforeunload', () => sendInstallHeartbeat(true));
 
   // =========================================================================
   // 5. MAIN ENTRY & OBSERVERS
