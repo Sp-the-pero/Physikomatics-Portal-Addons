@@ -2,7 +2,7 @@
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.3.4
+// @version      5.3.5
 // @author       Guy from Karachi
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
@@ -50,6 +50,7 @@
   const DELAY_HISTORY_NAV_MS = 900;
   const DELAY_MUTATION_DEBOUNCE_MS = 650;
   const DELAY_HEARTBEAT_ACTIVE_MS = 5 * 60 * 1000; // Active status heartbeat interval (5 min)
+  const DELAY_HIDDEN_OFFLINE_GRACE_MS = 5 * 60 * 1000; // Wait 5 min after tab hide before writing Last seen
   // =========================================================================
 
   let comparisonViewOpen = false;
@@ -2185,13 +2186,14 @@
     const pill = [...document.body.children].find((el) => el.dataset?.ptSyncPill === '1');
     if (!pill) return;
     const dark = isDarkThemeActive();
+    const primaryColor = getPrimaryColor();
     pill.style.backgroundColor = dark ? '#161b22' : '#ffffff';
     pill.style.borderColor = dark ? '#2d3748' : '#e5e7eb';
     pill.style.boxShadow = dark ? '0 2px 8px rgba(0,0,0,.45)' : '0 1px 4px rgba(0,0,0,.12)';
     const map = {
       idle: ['☁ Sync', dark ? '#9ca3af' : '#6b7280'],
       syncing: ['☁ Syncing…', dark ? '#9ca3af' : '#6b7280'],
-      ok: ['☁ Synced', dark ? '#34d399' : '#047857'],
+      ok: ['☁ Synced', primaryColor],
       error: ['☁ Sync failed', dark ? '#f87171' : '#b91c1c']
     };
     const [label, color] = map[syncStatus.state] || map.idle;
@@ -2268,6 +2270,7 @@
 
   const INSTALL_ID_KEY = 'physikomatics_install_id_v1';
   let lastHeartbeatAt = 0;
+  let hiddenGraceTimer = null;
   const scriptBootAt = Date.now();
   const getInstallId = () => {
     try {
@@ -2303,34 +2306,98 @@
   const getHeaderUserName = () => {
     try {
       const header = document.querySelector('header.ant-layout-header, header');
-      if (!header) return '';
+      if (header) {
+        // Strategy A: Header profile trigger/block that contains "(Roll no: ...)"
+        const candidates = [...header.querySelectorAll('.ant-dropdown-trigger, [role="button"], button, div, span')];
+        for (const el of candidates) {
+          if (el.closest('.anticon') || el.closest('svg')) continue;
+          const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!rawText || rawText.length > 140) continue;
+          if (!/\(\s*roll\s*no\s*:/i.test(rawText)) continue;
+          if (/\bbatch\b/i.test(rawText)) continue;
 
-      // Target only the user profile trigger/block in the header that contains "(Roll no: ...)"
-      const candidates = [...header.querySelectorAll('.ant-dropdown-trigger, [role="button"], button, div, span')];
-      for (const el of candidates) {
-        if (el.closest('.anticon') || el.closest('svg')) continue;
-        const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!rawText || rawText.length > 140) continue;
-        if (!/\(\s*roll\s*no\s*:/i.test(rawText)) continue;
+          const primarySpan = [...el.querySelectorAll('span, strong')]
+            .find((sp) => {
+              if (sp.children.length > 0 || sp.closest('.anticon')) return false;
+              const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
+              return t.length >= 2 && !/roll\s*no/i.test(t) && !/^\(.*\)$/.test(t);
+            });
 
-        // Ignore batch selector titles
-        if (/\bbatch\b/i.test(rawText)) continue;
+          if (primarySpan) {
+            return primarySpan.textContent.replace(/\s+/g, ' ').trim().slice(0, 120);
+          }
 
-        // Prefer the primary name span before the secondary "(Roll no: ...)" span
-        const primarySpan = [...el.querySelectorAll('span, strong')]
-          .find((sp) => {
-            if (sp.children.length > 0 || sp.closest('.anticon')) return false;
-            const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
-            return t.length >= 2 && !/roll\s*no/i.test(t) && !/^\(.*\)$/.test(t);
-          });
-
-        if (primarySpan) {
-          return primarySpan.textContent.replace(/\s+/g, ' ').trim().slice(0, 120);
+          const stripped = rawText.replace(/\(\s*roll\s*no\s*:[^)]*\)/gi, '').replace(/\s+/g, ' ').trim();
+          if (stripped && stripped.length >= 2) {
+            return stripped.slice(0, 120);
+          }
         }
 
-        const stripped = rawText.replace(/\(\s*roll\s*no\s*:[^)]*\)/gi, '').replace(/\s+/g, ' ').trim();
-        if (stripped && stripped.length >= 2) {
-          return stripped.slice(0, 120);
+        // Strategy B: Avatar-adjacent profile chip in <header> (some layouts omit Roll no)
+        const avatar = header.querySelector('.ant-avatar');
+        const profileWrap = avatar?.closest('.ant-dropdown-trigger, [role="button"], button, .flex, div');
+        if (profileWrap && profileWrap !== header) {
+          const leafSpans = [...profileWrap.querySelectorAll('span, strong')]
+            .filter((sp) => sp.children.length === 0 && !sp.closest('.ant-avatar') && !sp.closest('.anticon'));
+          for (const sp of leafSpans) {
+            const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!isInvalidUserName(t) && !/roll\s*no/i.test(t) && !/^\(.*\)$/.test(t) && !/@/.test(t)) {
+              return t.slice(0, 120);
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return '';
+  };
+
+  // Strategy C (one-time fallback if DOM header didn't expose name): read public display name
+  // from portal's localStorage user JSON or unencrypted JWT payload claims.
+  const getStoredAuthUserName = () => {
+    try {
+      const pickName = (obj) => {
+        if (!obj || typeof obj !== 'object') return '';
+        const candidates = [
+          obj.name,
+          obj.fullName,
+          obj.full_name,
+          obj.studentName,
+          obj.user?.name,
+          obj.user?.fullName,
+          obj.user?.studentName,
+          obj.profile?.name
+        ];
+        for (const c of candidates) {
+          if (typeof c === 'string') {
+            const clean = c.replace(/\s+/g, ' ').trim();
+            if (!isInvalidUserName(clean) && !/@/.test(clean)) return clean.slice(0, 120);
+          }
+        }
+        return '';
+      };
+
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (!k || k === 'theme') continue;
+        const raw = window.localStorage.getItem(k);
+        if (!raw || raw.length > 8000) continue;
+
+        try {
+          const parsed = JSON.parse(raw);
+          const found = pickName(parsed);
+          if (found) return found;
+        } catch (_) {}
+
+        const token = raw.replace(/^["']|["']$/g, '').trim();
+        const parts = token.split('.');
+        if (parts.length === 3 && parts[1].length >= 10) {
+          try {
+            const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+            const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+            const payload = JSON.parse(atob(padded));
+            const found = pickName(payload);
+            if (found) return found;
+          } catch (_) {}
         }
       }
     } catch (_) {}
@@ -2405,11 +2472,11 @@
     // Wait 20 seconds after portal load so auth & header user profile have settled
     if (!forceOffline && now - scriptBootAt < 20000) return;
 
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.4';
-    const liveName = getHeaderUserName();
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.5';
     const prevMeta = gmReadJson('physikomatics_hb_meta_v2', {}) || {};
     const cachedName = !isInvalidUserName(prevMeta.userName) ? prevMeta.userName : '';
-    const resolvedName = !isInvalidUserName(liveName) ? liveName : cachedName;
+    const liveName = cachedName || getHeaderUserName() || getStoredAuthUserName();
+    const resolvedName = !isInvalidUserName(liveName) ? liveName : '';
     const hasVerifiedName = !isInvalidUserName(resolvedName);
 
     const rawTheme = getPortalTheme();
@@ -2426,13 +2493,13 @@
     const dbKey = hasVerifiedName ? buildNamedInstallKey(resolvedName, device, version) : rawId;
     const keyChanged = Boolean(prevMeta.dbKey && prevMeta.dbKey !== dbKey);
 
-    const isOnline = !forceOffline && !document.hidden;
-    const statusText = isOnline ? 'Online' : `Last seen: ${formatLastOnlineTimestamp(now)}`;
-    const statusChanged = prevMeta.statusText !== statusText;
+    const statusText = forceOffline ? `Last seen: ${formatLastOnlineTimestamp(now)}` : 'Online';
+    const wentOffline = forceOffline && prevMeta.statusText === 'Online';
+    const cameOnline = !forceOffline && prevMeta.statusText && prevMeta.statusText !== 'Online';
 
     // Poll every 15s while name is still Unknown/invalid; once verified, check every DELAY_HEARTBEAT_ACTIVE_MS
     const cooldownMs = !hasVerifiedName ? 15 * 1000 : DELAY_HEARTBEAT_ACTIVE_MS;
-    if (!forceOffline && !statusChanged && !nameChanged && !versionChanged && !themeChanged && !keyChanged && now - lastHeartbeatAt < cooldownMs) return;
+    if (!wentOffline && !cameOnline && !nameChanged && !versionChanged && !themeChanged && !keyChanged && now - lastHeartbeatAt < cooldownMs) return;
 
     lastHeartbeatAt = now;
     const payload = hasVerifiedName
@@ -2458,6 +2525,7 @@
 
     gmWriteJson('physikomatics_hb_meta_v2', {
       userName: resolvedName,
+      authLookupDone: Boolean(prevMeta.authLookupDone || hasVerifiedName),
       version,
       updatedAt,
       updatedAtText,
@@ -2515,14 +2583,25 @@
   }, DELAY_HEARTBEAT_ACTIVE_MS);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      sendInstallHeartbeat(true);
+      clearTimeout(hiddenGraceTimer);
+      hiddenGraceTimer = setTimeout(() => {
+        if (document.hidden) sendInstallHeartbeat(true);
+      }, DELAY_HIDDEN_OFFLINE_GRACE_MS);
     } else {
+      clearTimeout(hiddenGraceTimer);
+      hiddenGraceTimer = null;
       sendInstallHeartbeat(false);
       cloudSync(false);
     }
   });
-  window.addEventListener('pagehide', () => sendInstallHeartbeat(true));
-  window.addEventListener('beforeunload', () => sendInstallHeartbeat(true));
+  window.addEventListener('pagehide', () => {
+    clearTimeout(hiddenGraceTimer);
+    sendInstallHeartbeat(true);
+  });
+  window.addEventListener('beforeunload', () => {
+    clearTimeout(hiddenGraceTimer);
+    sendInstallHeartbeat(true);
+  });
 
   // =========================================================================
   // 5. MAIN ENTRY & OBSERVERS
