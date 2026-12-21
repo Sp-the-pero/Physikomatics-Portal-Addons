@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
+// @version      5.3.6
+// @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
-// @version      5.3.5
 // @author       Guy from Karachi
-// @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @match        https://portal.physikomatics.com/*
 // @updateURL    https://raw.githubusercontent.com/Sp-the-pero/Physikomatics-Portal-Addons/main/pkm_metrics.user.js
 // @downloadURL  https://raw.githubusercontent.com/Sp-the-pero/Physikomatics-Portal-Addons/main/pkm_metrics.user.js
@@ -12,6 +12,7 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
 // @connect      physikomatics-data-cloud-default-rtdb.asia-southeast1.firebasedatabase.app
 // @run-at       document-idle
 // ==/UserScript==
@@ -98,6 +99,11 @@
       }
       window.localStorage.removeItem('physikomatics_install_id_v1');
       window.localStorage.removeItem('physikomatics_runner_v1');
+      window.localStorage.removeItem('physikomatics_hb_meta_v2');
+
+      if (typeof GM_deleteValue === 'function') {
+        GM_deleteValue('physikomatics_hb_meta_v2');
+      }
     } catch (_) {}
   };
   migrateLegacyLocalStorage();
@@ -1754,20 +1760,47 @@
 
     let item = document.getElementById('physiko-sidebar-compare-item');
     if (!item) {
-      item = document.createElement('li');
-      item.id = 'physiko-sidebar-compare-item';
-      item.className = 'ant-menu-item';
-      item.setAttribute('role', 'menuitem');
-      item.tabIndex = 0;
-      item.style.cssText = 'display:flex;align-items:center;gap:10px;cursor:pointer;';
-      item.innerHTML = `
-        <span role="img" aria-label="bar-chart" class="anticon anticon-bar-chart ant-menu-item-icon">
-          <svg viewBox="64 64 896 896" focusable="false" data-icon="bar-chart" width="1em" height="1em" fill="currentColor" aria-hidden="true">
-            <path d="M888 792H200V168c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v688c0 4.4 3.6 8 8 8h752c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm-600-80h56c4.4 0 8-3.6 8-8V560c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v144c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V384c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v320c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V462c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v242c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V304c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v400c0 4.4 3.6 8 8 8z"></path>
-          </svg>
-        </span>
-        <span class="ant-menu-title-content">Batch Comparison</span>
-      `;
+      const siblingItem = [...sidebarMenu.querySelectorAll('.ant-menu-item')].find(
+        (el) => el.id !== 'physiko-sidebar-compare-item'
+      );
+
+      if (siblingItem) {
+        item = siblingItem.cloneNode(true);
+        item.id = 'physiko-sidebar-compare-item';
+        item.classList.remove('ant-menu-item-selected', 'ant-menu-item-active');
+        item.removeAttribute('aria-current');
+
+        const iconSlot = item.querySelector('.ant-menu-item-icon, .anticon');
+        if (iconSlot) {
+          iconSlot.className = 'anticon anticon-bar-chart ant-menu-item-icon';
+          iconSlot.setAttribute('aria-label', 'bar-chart');
+          iconSlot.innerHTML = `
+            <svg viewBox="64 64 896 896" focusable="false" data-icon="bar-chart" width="1em" height="1em" fill="currentColor" aria-hidden="true">
+              <path d="M888 792H200V168c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v688c0 4.4 3.6 8 8 8h752c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm-600-80h56c4.4 0 8-3.6 8-8V560c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v144c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V384c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v320c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V462c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v242c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V304c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v400c0 4.4 3.6 8 8 8z"></path>
+            </svg>
+          `;
+        }
+
+        const labelSlot = item.querySelector('.ant-menu-title-content');
+        if (labelSlot) {
+          labelSlot.textContent = 'Batch Comparison';
+        }
+      } else {
+        item = document.createElement('li');
+        item.id = 'physiko-sidebar-compare-item';
+        item.className = 'ant-menu-item';
+        item.setAttribute('role', 'menuitem');
+        item.tabIndex = 0;
+        item.innerHTML = `
+          <span role="img" aria-label="bar-chart" class="anticon anticon-bar-chart ant-menu-item-icon">
+            <svg viewBox="64 64 896 896" focusable="false" data-icon="bar-chart" width="1em" height="1em" fill="currentColor" aria-hidden="true">
+              <path d="M888 792H200V168c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v688c0 4.4 3.6 8 8 8h752c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm-600-80h56c4.4 0 8-3.6 8-8V560c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v144c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V384c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v320c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V462c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v242c0 4.4 3.6 8 8 8zm152 0h56c4.4 0 8-3.6 8-8V304c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v400c0 4.4 3.6 8 8 8z"></path>
+            </svg>
+          </span>
+          <span class="ant-menu-title-content">Batch Comparison</span>
+        `;
+      }
+
       item.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -2272,6 +2305,15 @@
   let lastHeartbeatAt = 0;
   let hiddenGraceTimer = null;
   const scriptBootAt = Date.now();
+  let hbState = {
+    userName: '',
+    version: '',
+    updatedAt: 0,
+    updatedAtText: '',
+    theme: '',
+    dbKey: '',
+    statusText: ''
+  };
   const getInstallId = () => {
     try {
       let id = gmReadJson(INSTALL_ID_KEY, null);
@@ -2469,39 +2511,53 @@
     if (!rawId) return;
     const now = Date.now();
 
-    // Wait 20 seconds after portal load so auth & header user profile have settled
-    if (!forceOffline && now - scriptBootAt < 20000) return;
+    // Wait 4 seconds after portal load so header/storage has settled
+    if (!forceOffline && now - scriptBootAt < 4000) return;
 
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.5';
-    const prevMeta = gmReadJson('physikomatics_hb_meta_v2', {}) || {};
-    const cachedName = !isInvalidUserName(prevMeta.userName) ? prevMeta.userName : '';
+    // Ignore logged-out / auth-screen tabs so stale background tabs never overwrite active sessions
+    const hasPortalHeader = Boolean(document.querySelector('header.ant-layout-header, header'));
+    if (!forceOffline && !hasPortalHeader) return;
+
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.6';
+    const cachedName = !isInvalidUserName(hbState.userName) ? hbState.userName : '';
     const liveName = cachedName || getHeaderUserName() || getStoredAuthUserName();
     const resolvedName = !isInvalidUserName(liveName) ? liveName : '';
     const hasVerifiedName = !isInvalidUserName(resolvedName);
 
     const rawTheme = getPortalTheme();
-    const resolvedTheme = (rawTheme && rawTheme !== 'Unknown') ? rawTheme : (prevMeta.theme && prevMeta.theme !== 'Unknown' ? prevMeta.theme : 'Unknown');
-    const nameChanged = Boolean(hasVerifiedName && prevMeta.userName !== resolvedName);
-    const versionChanged = prevMeta.version !== version;
-    const themeChanged = Boolean(resolvedTheme !== 'Unknown' && prevMeta.theme !== resolvedTheme);
+    const resolvedTheme = (rawTheme && rawTheme !== 'Unknown') ? rawTheme : (hbState.theme && hbState.theme !== 'Unknown' ? hbState.theme : 'Unknown');
+    const nameChanged = Boolean(hasVerifiedName && hbState.userName !== resolvedName);
+    const versionChanged = hbState.version !== version;
+    const themeChanged = Boolean(resolvedTheme !== 'Unknown' && hbState.theme !== resolvedTheme);
 
-    const updatedAt = (versionChanged || !prevMeta.updatedAt) ? now : prevMeta.updatedAt;
-    const updatedAtText = (versionChanged || !prevMeta.updatedAtText) ? formatHumanTimestamp(updatedAt) : prevMeta.updatedAtText;
+    const updatedAt = (versionChanged || !hbState.updatedAt) ? now : hbState.updatedAt;
+    const updatedAtText = (versionChanged || !hbState.updatedAtText) ? formatHumanTimestamp(updatedAt) : hbState.updatedAtText;
     const device = getDeviceType();
 
-    // Keep UUID as key until a valid name is captured; only promote to "Name (Device - vX.Y.Z)" once verified
+    // Keep UUID as key until a valid name is captured; promote to "Name (Device - vX_Y_Z)" once verified
     const dbKey = hasVerifiedName ? buildNamedInstallKey(resolvedName, device, version) : rawId;
-    const keyChanged = Boolean(prevMeta.dbKey && prevMeta.dbKey !== dbKey);
+    const keyChanged = Boolean(hbState.dbKey && hbState.dbKey !== dbKey);
 
     const statusText = forceOffline ? `Last seen: ${formatLastOnlineTimestamp(now)}` : 'Online';
-    const wentOffline = forceOffline && prevMeta.statusText === 'Online';
-    const cameOnline = !forceOffline && prevMeta.statusText && prevMeta.statusText !== 'Online';
+    const wentOffline = forceOffline && hbState.statusText === 'Online';
+    const cameOnline = !forceOffline && hbState.statusText && hbState.statusText !== 'Online';
 
-    // Poll every 15s while name is still Unknown/invalid; once verified, check every DELAY_HEARTBEAT_ACTIVE_MS
-    const cooldownMs = !hasVerifiedName ? 15 * 1000 : DELAY_HEARTBEAT_ACTIVE_MS;
+    // Poll every 10s while name is still Unknown/invalid; once verified, check every DELAY_HEARTBEAT_ACTIVE_MS
+    const cooldownMs = !hasVerifiedName ? 10 * 1000 : DELAY_HEARTBEAT_ACTIVE_MS;
     if (!wentOffline && !cameOnline && !nameChanged && !versionChanged && !themeChanged && !keyChanged && now - lastHeartbeatAt < cooldownMs) return;
 
+    const prevKey = hbState.dbKey;
     lastHeartbeatAt = now;
+    hbState = {
+      userName: resolvedName,
+      version,
+      updatedAt,
+      updatedAtText,
+      theme: resolvedTheme,
+      dbKey,
+      statusText
+    };
+
     const payload = hasVerifiedName
       ? {
           '01_status': statusText,
@@ -2523,17 +2579,6 @@
           lastSeen: now
         };
 
-    gmWriteJson('physikomatics_hb_meta_v2', {
-      userName: resolvedName,
-      authLookupDone: Boolean(prevMeta.authLookupDone || hasVerifiedName),
-      version,
-      updatedAt,
-      updatedAtText,
-      theme: resolvedTheme,
-      dbKey,
-      statusText
-    });
-
     if (forceOffline) {
       try {
         fetch(`${FIREBASE_DB_URL.replace(/\/+$/, '')}/stats/installs/${encodeKey(dbKey)}.json?print=silent`, {
@@ -2548,10 +2593,10 @@
 
     dbRequest('PUT', `stats/installs/${encodeKey(dbKey)}`, payload, '?print=silent')
       .then(() => {
-        // Once promoted to "Name (Device - vX.Y.Z)", remove any previous key (UUID, old version key, or un-versioned key)
+        // Clean up only the UUID or legacy un-versioned key (never delete another versioned key)
         if (hasVerifiedName) {
           const legacyUnversionedKey = `${sanitizeFirebaseKey(resolvedName)} (${sanitizeFirebaseKey(device)})`;
-          const oldKeys = new Set([prevMeta.dbKey, rawId, legacyUnversionedKey].filter((k) => k && k !== dbKey));
+          const oldKeys = new Set([prevKey === rawId ? rawId : '', rawId, legacyUnversionedKey].filter((k) => k && k !== dbKey));
           oldKeys.forEach((oldK) => {
             dbRequest('DELETE', `stats/installs/${encodeKey(oldK)}`, undefined, '?print=silent').catch(() => {});
           });
