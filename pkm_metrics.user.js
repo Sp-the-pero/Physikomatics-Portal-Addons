@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
-// @version      5.3.7
+// @version      5.3.8
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
@@ -25,10 +25,16 @@
     const clean = String(name || '').replace(/\s+/g, ' ').trim();
     if (!clean || clean.length < 2) return true;
     if (/^unknown$/i.test(clean)) return true;
-    if (/\b(?:batch|ecat|mdcat|net)\b/i.test(clean)) return true;
-    if (/^rec[_-]/i.test(clean) || /\d{4,}/.test(clean) || /^[a-z0-9_-]+$/i.test(clean) && !/[a-z]{2,}/i.test(clean)) return true;
-    if (clean.includes('_')) return true;
+    if (/^(?:rec_|user_|usr_|id_|uid_|student_)/i.test(clean)) return true;
+    if (/_/.test(clean) || /^[a-z0-9_-]{12,}$/i.test(clean)) return true;
+    if (/\d{4,}/.test(clean) || !/[a-zA-Z]{2,}/.test(clean)) return true;
     return false;
+  };
+
+  const buildNamedInstallKey = (name, device, index = 1) => {
+    const cleanName = sanitizeFirebaseKey(name) || 'Unknown';
+    const cleanDev = sanitizeFirebaseKey(device) || 'Unknown';
+    return index > 1 ? `${cleanName} (${cleanDev} ${index})` : `${cleanName} (${cleanDev})`;
   };
 
   const isDomInjectionAllowed = () => {
@@ -193,12 +199,16 @@
       cleaned = true;
     });
 
-    // Cap chapterTotals.domCount whenever all lectures in a chapter are already accounted for
-    // and domCount was inflated by ghost duplicates.
+    // Fix inflated domCount values: if domCount is larger than actual unique lectures
+    // or a ghost duplicate leftover, clamp it down immediately on boot.
     const countByChap = new Map();
+    const timedCountByChap = new Map();
     Object.values(store.lectures).forEach((lec) => {
       const tk = `${lec.subjectId}::${lec.chapterKey}`;
       countByChap.set(tk, (countByChap.get(tk) || 0) + 1);
+      if (typeof lec.seconds === 'number' && lec.seconds > 0) {
+        timedCountByChap.set(tk, (timedCountByChap.get(tk) || 0) + 1);
+      }
     });
 
     Object.keys(store.chapterTotals).forEach((tk) => {
@@ -209,7 +219,8 @@
         return;
       }
       const actualCount = countByChap.get(tk) || 0;
-      if (actualCount > 0 && entry.domCount > actualCount * 1.5 && entry.domCount === actualCount * 2) {
+      const timedCount = timedCountByChap.get(tk) || 0;
+      if (actualCount > 0 && entry.domCount > actualCount && (timedCount === actualCount || entry.domCount >= actualCount * 1.5)) {
         entry.domCount = actualCount;
         cleaned = true;
       }
@@ -2459,62 +2470,66 @@
       .trim()
       .slice(0, 140);
 
-  const buildNamedInstallKey = (name, device) => {
-    const cleanName = sanitizeFirebaseKey(name) || 'Unknown';
-    const cleanDev = sanitizeFirebaseKey(device) || 'Unknown';
-    return `${cleanName} (${cleanDev})`;
-  };
-
-  // Extract public display name exclusively from portal's localStorage user JSON or JWT payload claims.
+  // Extract public display name exclusively from portal's localStorage/sessionStorage user JSON or JWT claims.
   const getStoredAuthUserName = () => {
-    try {
-      const pickName = (obj) => {
-        if (!obj || typeof obj !== 'object') return '';
-        const candidates = [
-          obj.name,
-          obj.fullName,
-          obj.full_name,
-          obj.studentName,
-          obj.user?.name,
-          obj.user?.fullName,
-          obj.user?.studentName,
-          obj.profile?.name
-        ];
-        for (const c of candidates) {
-          if (typeof c === 'string') {
-            const clean = c.replace(/\s+/g, ' ').trim();
-            if (!isInvalidUserName(clean) && !/@/.test(clean)) return clean.slice(0, 120);
-          }
-        }
-        return '';
-      };
+    const seen = new WeakSet();
+    const pickName = (obj, depth = 0) => {
+      if (!obj || typeof obj !== 'object' || depth > 4 || seen.has(obj)) return '';
+      seen.add(obj);
 
-      for (let i = 0; i < window.localStorage.length; i++) {
-        const k = window.localStorage.key(i);
-        if (!k || k === 'theme') continue;
-        const raw = window.localStorage.getItem(k);
-        if (!raw || raw.length > 8000) continue;
-
-        try {
-          const parsed = JSON.parse(raw);
-          const found = pickName(parsed);
-          if (found) return found;
-        } catch (_) {}
-
-        const token = raw.replace(/^["']|["']$/g, '').trim();
-        const parts = token.split('.');
-        if (parts.length === 3 && parts[1].length >= 10) {
-          try {
-            const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-            const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-            const payload = JSON.parse(atob(padded));
-            const found = pickName(payload);
-            if (found) return found;
-          } catch (_) {}
+      const directKeys = ['name', 'fullName', 'full_name', 'studentName', 'student_name', 'displayName', 'userName', 'username'];
+      for (const key of directKeys) {
+        if (typeof obj[key] === 'string') {
+          const clean = obj[key].replace(/\s+/g, ' ').trim();
+          if (!isInvalidUserName(clean) && !/@/.test(clean)) return clean.slice(0, 120);
         }
       }
-    } catch (_) {}
-    return '';
+
+      if (typeof obj.firstName === 'string' && typeof obj.lastName === 'string') {
+        const combined = `${obj.firstName} ${obj.lastName}`.replace(/\s+/g, ' ').trim();
+        if (!isInvalidUserName(combined) && !/@/.test(combined)) return combined.slice(0, 120);
+      }
+
+      for (const val of Object.values(obj)) {
+        if (val && typeof val === 'object') {
+          const nested = pickName(val, depth + 1);
+          if (nested) return nested;
+        }
+      }
+      return '';
+    };
+
+    const scanStorage = (storage) => {
+      try {
+        for (let i = 0; i < storage.length; i++) {
+          const k = storage.key(i);
+          if (!k || k === 'theme') continue;
+          const raw = storage.getItem(k);
+          if (!raw || raw.length > 16000) continue;
+
+          try {
+            const parsed = JSON.parse(raw);
+            const found = pickName(parsed);
+            if (found) return found;
+          } catch (_) {}
+
+          const token = raw.replace(/^["']|["']$/g, '').trim();
+          const parts = token.split('.');
+          if (parts.length === 3 && parts[1].length >= 10) {
+            try {
+              const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+              const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+              const payload = JSON.parse(atob(padded));
+              const found = pickName(payload);
+              if (found) return found;
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      return '';
+    };
+
+    return scanStorage(window.localStorage) || scanStorage(window.sessionStorage);
   };
 
   const formatHumanTimestamp = (ms) => {
@@ -2582,12 +2597,9 @@
     if (!rawId) return;
     const now = Date.now();
 
-    // Wait 4 seconds after portal load so header/storage has settled
-    if (!forceOffline && now - scriptBootAt < 4000) return;
-
-    // Ignore logged-out / auth-screen tabs so stale background tabs never overwrite active sessions
-    const hasPortalHeader = Boolean(document.querySelector('header.ant-layout-header, header'));
-    if (!forceOffline && !hasPortalHeader) return;
+    // Skip auth/login routes only; allow mobile/collapsed layouts where <header> differs
+    const isAuthRoute = /^\/(login|signin|register|signup|auth|forgot-password)/i.test(window.location.pathname);
+    if (!forceOffline && isAuthRoute) return;
 
     const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.7';
     const cachedName = !isInvalidUserName(hbState.userName) ? hbState.userName : '';
@@ -2605,8 +2617,11 @@
     const updatedAtText = (versionChanged || !hbState.updatedAtText) ? formatHumanTimestamp(updatedAt) : hbState.updatedAtText;
     const device = getDeviceType();
 
-    // Keep UUID as key until a valid name is captured; promote to "Name (Device)" once verified
-    const dbKey = hasVerifiedName ? buildNamedInstallKey(resolvedName, device) : rawId;
+    // Keep UUID as key until a valid name is captured; reuse resolved Desktop / Desktop 2 key if already assigned
+    const baseDbKey = hasVerifiedName ? buildNamedInstallKey(resolvedName, device, 1) : rawId;
+    const dbKey = hasVerifiedName
+      ? (hbState.dbKey && hbState.dbKey.startsWith(`${sanitizeFirebaseKey(resolvedName)} (${sanitizeFirebaseKey(device)}`) ? hbState.dbKey : baseDbKey)
+      : rawId;
     const keyChanged = Boolean(hbState.dbKey && hbState.dbKey !== dbKey);
 
     const statusText = forceOffline ? `Last seen: ${formatLastOnlineTimestamp(now)}` : 'Online';
@@ -2661,19 +2676,57 @@
       return;
     }
 
-    dbRequest('PUT', `stats/installs/${encodeKey(dbKey)}`, payload, '?print=silent')
-      .then(() => {
-        // Clean up the temporary UUID key once promoted to "Name (Device)"
-        if (hasVerifiedName) {
-          const oldKeys = new Set([prevKey === rawId ? rawId : '', rawId].filter((k) => k && k !== dbKey));
-          oldKeys.forEach((oldK) => {
-            dbRequest('DELETE', `stats/installs/${encodeKey(oldK)}`, undefined, '?print=silent').catch(() => {});
-          });
-        }
-      })
-      .catch((err) => {
-        console.warn('[Physiko Heartbeat] Firebase write failed:', err?.message || err);
-      });
+    const writeInstallEntry = async () => {
+      let targetKey = dbKey;
+
+      // If this is a named key, check /stats/installs so a 2nd Desktop/Mobile with a different deviceId
+      // registers as "Name (Desktop 2)" instead of overwriting "Name (Desktop)".
+      if (hasVerifiedName) {
+        try {
+          const allInstalls = await dbRequest('GET', 'stats/installs');
+          if (isObj(allInstalls)) {
+            const cleanName = sanitizeFirebaseKey(resolvedName);
+            const cleanDev = sanitizeFirebaseKey(device);
+            const prefix = `${cleanName} (${cleanDev}`;
+
+            // 1. Check if this exact deviceId already has a numbered slot
+            const existingEntry = Object.entries(allInstalls).find(
+              ([k, v]) => k.startsWith(prefix) && isObj(v) && v.deviceId === rawId
+            );
+            if (existingEntry) {
+              targetKey = existingEntry[0];
+            } else {
+              // 2. Otherwise pick the lowest unused slot: "Name (Desktop)", "Name (Desktop 2)", etc.
+              let slot = 1;
+              while (true) {
+                const candidate = buildNamedInstallKey(resolvedName, device, slot);
+                const occupant = allInstalls[candidate];
+                if (!occupant || !isObj(occupant) || occupant.deviceId === rawId) {
+                  targetKey = candidate;
+                  break;
+                }
+                slot += 1;
+              }
+            }
+            hbState.dbKey = targetKey;
+          }
+        } catch (_) {}
+      }
+
+      await dbRequest('PUT', `stats/installs/${encodeKey(targetKey)}`, payload, '?print=silent');
+
+      // Clean up the temporary UUID key once promoted to "Name (Device)"
+      if (hasVerifiedName) {
+        const oldKeys = new Set([prevKey === rawId ? rawId : '', rawId].filter((k) => k && k !== targetKey));
+        oldKeys.forEach((oldK) => {
+          dbRequest('DELETE', `stats/installs/${encodeKey(oldK)}`, undefined, '?print=silent').catch(() => {});
+        });
+      }
+    };
+
+    writeInstallEntry().catch((err) => {
+      console.warn('[Physiko Heartbeat] Firebase write failed:', err?.message || err);
+    });
   };
 
   const schedulePush = () => {
@@ -2732,6 +2785,7 @@
     const listChanged = !comparisonViewOpen && syncRecordingsList(store);
     const probeChanged = !comparisonViewOpen && probeOpenedLectureEmbeds(store);
     if (metaChanged || listChanged || probeChanged) {
+      sanitizeStore(store);
       saveStore(store);
     }
     if (!domAllowed) return;
@@ -2742,6 +2796,7 @@
     renderChapterMetrics(store);
   };
 
+  sendInstallHeartbeat();
   setTimeout(() => { run(); cloudSync(true); }, DELAY_INITIAL_RUN_MS);
 
   const onStoreChanged = () => {
