@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Physikomatics — Metrics, Progress & Batch Comparison
-// @version      5.3.6
+// @version      5.3.7
 // @description  Embeds chapter metrics & progress bars, auto-captures opened lecture durations, formats lecture duration badges in Xh Ym, adds a sidebar Batch Comparison (25-26 vs 26-27) page, and shares lecture durations through a Firebase database (automatic).
 // @namespace    https://portal.physikomatics.com/
 // @icon         https://physikomatics.com/physikomatic-symbol.png
@@ -26,6 +26,8 @@
     if (!clean || clean.length < 2) return true;
     if (/^unknown$/i.test(clean)) return true;
     if (/\b(?:batch|ecat|mdcat|net)\b/i.test(clean)) return true;
+    if (/^rec[_-]/i.test(clean) || /\d{4,}/.test(clean) || /^[a-z0-9_-]+$/i.test(clean) && !/[a-z]{2,}/i.test(clean)) return true;
+    if (clean.includes('_')) return true;
     return false;
   };
 
@@ -110,6 +112,27 @@
 
   const normalizeKey = (text) => String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
 
+  // Extract clean text from a DOM element while stripping out any [data-pkm-ui] descendants
+  // injected by Script 1 or Script 2 so badges/buttons never pollute titleKey or chapterKey.
+  const getCleanElementText = (el) => {
+    if (!el) return '';
+    if (!el.querySelector || !el.querySelector('[data-pkm-ui]')) {
+      return (el.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll('[data-pkm-ui]').forEach((node) => node.remove());
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+  };
+
+  // Canonicalize lecture title keys (collapsing minor punctuation/spacing variants like
+  // "Lecture - 1" vs "Lecture 1" or "Lec #01" vs "Lec 1") so remote/local keys never double-count.
+  const canonicalLectureKey = (text) =>
+    normalizeKey(text)
+      .replace(/[#:\-–—_|/\\]+/g, ' ')
+      .replace(/\b0+(\d+)\b/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim();
+
   const escapeHtml = (str) =>
     String(str || '')
       .replace(/&/g, '&amp;')
@@ -117,8 +140,8 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
 
-  // Remove any corrupted/mismatched lecture entries where recordingsUrl's ?chapter=
-  // does not match the entry's chapterKey, or where chapterTotals got inflated.
+  // Remove any corrupted/mismatched or ghost duplicate lecture entries (e.g. untimed ghost duplicates
+  // created by slightly different title punctuation or stale DOM scrapes).
   const sanitizeStore = (store) => {
     let cleaned = false;
 
@@ -129,7 +152,7 @@
 
     Object.keys(store.lectures).forEach((lecId) => {
       const lec = store.lectures[lecId];
-      if (!lec || !lec.subjectId || !lec.chapterKey) {
+      if (!lec || !lec.subjectId || !lec.chapterKey || !lec.title) {
         delete store.lectures[lecId];
         cleaned = true;
         return;
@@ -146,10 +169,48 @@
       }
     });
 
+    // Deduplicate ghost lecture entries within the same subject + chapter that share the same
+    // canonical title (e.g. "Lecture - 01" vs "Lecture 1"), keeping the timed/completed one.
+    const byCanon = new Map();
+    Object.entries(store.lectures).forEach(([lecId, lec]) => {
+      const canon = `${lec.subjectId}::${lec.chapterKey}::${canonicalLectureKey(lec.title)}`;
+      const prev = byCanon.get(canon);
+      if (!prev) {
+        byCanon.set(canon, { id: lecId, lec });
+        return;
+      }
+      const prevScore = (prev.lec.seconds > 0 ? 4 : 0) + (prev.lec.completed ? 2 : 0) + (prev.lec.recordingsUrl ? 1 : 0);
+      const currScore = (lec.seconds > 0 ? 4 : 0) + (lec.completed ? 2 : 0) + (lec.recordingsUrl ? 1 : 0);
+      if (currScore > prevScore) {
+        prev.lec.completed = Boolean(prev.lec.completed || lec.completed);
+        lec.completed = prev.lec.completed;
+        delete store.lectures[prev.id];
+        byCanon.set(canon, { id: lecId, lec });
+      } else {
+        prev.lec.completed = Boolean(prev.lec.completed || lec.completed);
+        delete store.lectures[lecId];
+      }
+      cleaned = true;
+    });
+
+    // Cap chapterTotals.domCount whenever all lectures in a chapter are already accounted for
+    // and domCount was inflated by ghost duplicates.
+    const countByChap = new Map();
+    Object.values(store.lectures).forEach((lec) => {
+      const tk = `${lec.subjectId}::${lec.chapterKey}`;
+      countByChap.set(tk, (countByChap.get(tk) || 0) + 1);
+    });
+
     Object.keys(store.chapterTotals).forEach((tk) => {
       const entry = store.chapterTotals[tk];
       if (!entry || typeof entry.domCount !== 'number' || !(entry.domCount >= 0)) {
         delete store.chapterTotals[tk];
+        cleaned = true;
+        return;
+      }
+      const actualCount = countByChap.get(tk) || 0;
+      if (actualCount > 0 && entry.domCount > actualCount * 1.5 && entry.domCount === actualCount * 2) {
+        entry.domCount = actualCount;
         cleaned = true;
       }
     });
@@ -461,23 +522,24 @@
   // =========================================================================
   const getLectureCards = () => {
     return [...document.querySelectorAll('main .ant-card')].filter((card) => {
-      if (card.querySelector('.ant-card')) return false;
-      return Boolean(card.querySelector('span[title] strong, span[title]') || /Topics Covered:/i.test(card.textContent || ''));
+      if (card.closest('[data-pkm-ui]')) return false;
+      if (card.querySelector('.ant-card:not([data-pkm-ui])')) return false;
+      return Boolean(card.querySelector('span[title] strong, span[title]') || /Topics Covered:/i.test(getCleanElementText(card)));
     });
   };
 
   const findNativeDurationBadge = (card) => {
-    const marked = card.querySelector('[data-physiko-native-badge="1"]');
+    const marked = card.querySelector('[data-pkm-metrics-native-badge="1"]');
     if (marked) return marked;
 
     const clockIcon = card.querySelector('[aria-label="clock-circle"]');
-    if (clockIcon) {
+    if (clockIcon && !clockIcon.closest('[data-pkm-ui]')) {
       return clockIcon.closest('span.inline-flex') || clockIcon.closest('span') || clockIcon.parentElement;
     }
 
     const spans = [...card.querySelectorAll('span')];
     for (const sp of spans) {
-      if (sp.closest('.physiko-card-duration') || sp.closest('.physiko-done-wrap')) continue;
+      if (sp.closest('[data-pkm-ui]') || sp.closest('.pkm-m-card-duration') || sp.closest('.pkm-m-done-wrap')) continue;
       if (sp.querySelector('span')) continue;
       const txt = sp.textContent.trim();
       if (/^\d{1,3}:[0-5]\d(?::[0-5]\d)?$/.test(txt)) {
@@ -506,14 +568,16 @@
   const renderCardDurationBadge = (card, seconds) => {
     const nativeBadge = findNativeDurationBadge(card);
     if (nativeBadge) {
-      card.querySelector('.physiko-card-duration')?.remove();
+      card.querySelector('.pkm-m-card-duration')?.remove();
+      card.querySelector('.pkm-m-card-dot')?.remove();
 
-      if (!nativeBadge.dataset.physikoRawDur) {
-        nativeBadge.dataset.physikoRawDur = nativeBadge.textContent.trim();
+      if (!nativeBadge.dataset.pkmMetricsRawDur) {
+        nativeBadge.dataset.pkmMetricsRawDur = nativeBadge.textContent.trim();
       }
-      nativeBadge.dataset.physikoNativeBadge = '1';
+      nativeBadge.dataset.pkmMetricsNativeBadge = '1';
+      nativeBadge.dataset.pkmUi = '1';
 
-      const rawSec = parseColonDuration(nativeBadge.dataset.physikoRawDur) || seconds;
+      const rawSec = parseColonDuration(nativeBadge.dataset.pkmMetricsRawDur) || seconds;
       if (rawSec && rawSec > 0) {
         const compact = formatCompactDuration(rawSec);
         applyPillStyles(nativeBadge);
@@ -540,27 +604,31 @@
     if (!metaRow) return;
 
     const label = formatCompactDuration(seconds);
-    let badge = card.querySelector('.physiko-card-duration');
+    let badge = card.querySelector('.pkm-m-card-duration');
     if (!badge) {
       const dot = document.createElement('span');
-      dot.className = 'h-1 w-1 rounded-full physiko-card-dot';
+      dot.className = 'h-1 w-1 rounded-full pkm-m-card-dot';
+      dot.dataset.pkmUi = '1';
+      dot.dataset.pkmMetrics = '1';
       dot.style.backgroundColor = 'rgb(217, 217, 217)';
 
       badge = document.createElement('span');
-      badge.className = 'physiko-card-duration';
+      badge.className = 'pkm-m-card-duration';
+      badge.dataset.pkmUi = '1';
+      badge.dataset.pkmMetrics = '1';
       badge.innerHTML = `
         <svg viewBox="64 64 896 896" width="11" height="11" fill="currentColor" aria-hidden="true">
           <path d="M512 64C264.6 64 64 264.6 64 512s200.6 448 448 448 448-200.6 448-448S759.4 64 512 64zm0 820c-205.4 0-372-166.6-372-372s166.6-372 372-372 372 166.6 372 372-166.6 372-372 372z"></path>
           <path d="M686.7 638.6L544.1 535.5V288c0-4.4-3.6-8-8-8H488c-4.4 0-8 3.6-8 8v275.4c0 2.6 1.2 5 3.3 6.5l165.4 120.6c3.6 2.6 8.6 1.8 11.2-1.7l28.6-39c2.6-3.7 1.8-8.7-1.8-11.2z"></path>
         </svg>
-        <span class="physiko-dur-text"></span>
+        <span class="pkm-m-dur-text"></span>
       `;
       metaRow.appendChild(dot);
       metaRow.appendChild(badge);
     }
 
     applyPillStyles(badge);
-    const txtEl = badge.querySelector('.physiko-dur-text');
+    const txtEl = badge.querySelector('.pkm-m-dur-text');
     if (txtEl && txtEl.textContent !== label) {
       txtEl.textContent = label;
     }
@@ -572,11 +640,15 @@
     const row = card.querySelector('.ant-card-body > .flex') || card.querySelector('.ant-card-body');
     if (!row) return;
 
-    let label = [...row.children].find((el) => el.tagName === 'LABEL' && el.querySelector('input[type="checkbox"]'));
+    let label = [...row.children].find((el) => el.dataset?.pkmMetricsDone === '1');
     let cb = label?.querySelector('input[type="checkbox"]');
 
     if (!label) {
       label = document.createElement('label');
+      label.className = 'pkm-m-done-wrap';
+      label.dataset.pkmUi = '1';
+      label.dataset.pkmMetrics = '1';
+      label.dataset.pkmMetricsDone = '1';
       label.style.cssText = `display:inline-flex;align-items:center;gap:5px;margin-left:auto;font-size:12px;color:${dark ? '#d1d5db' : '#4b5563'};cursor:pointer;user-select:none;flex-shrink:0;`;
 
       cb = document.createElement('input');
@@ -635,19 +707,30 @@
     }
 
     const activeIds = new Set();
+    const activeCanonKeys = new Set();
 
     cards.forEach((card, idx) => {
       const titleEl = card.querySelector('span[title] strong') || card.querySelector('span[title]');
-      const title = (titleEl?.textContent || titleEl?.getAttribute('title') || `Lecture ${idx + 1}`).replace(/\s+/g, ' ').trim();
+      const title = (getCleanElementText(titleEl) || titleEl?.getAttribute('title') || `Lecture ${idx + 1}`).replace(/\s+/g, ' ').trim();
       const titleKey = normalizeKey(title);
+      const canonTitle = canonicalLectureKey(title);
 
       const badgeEl = findNativeDurationBadge(card);
-      const rawBadgeText = badgeEl ? (badgeEl.dataset.physikoRawDur || badgeEl.textContent.trim()) : '';
+      const rawBadgeText = badgeEl ? (badgeEl.dataset.pkmMetricsRawDur || badgeEl.textContent.trim()) : '';
       const domSeconds = parseColonDuration(rawBadgeText);
 
       const id = `${subjectId}::${chapterKey}::${titleKey}`;
       activeIds.add(id);
-      const prev = store.lectures[id] || {};
+      activeCanonKeys.add(canonTitle);
+
+      // Inherit seconds/completed from any canonical-match sibling before removing ghost duplicates
+      let prev = store.lectures[id];
+      if (!prev) {
+        const aliasEntry = Object.values(store.lectures).find(
+          (l) => l && l.subjectId === subjectId && l.chapterKey === chapterKey && canonicalLectureKey(l.title) === canonTitle
+        );
+        prev = aliasEntry || {};
+      }
 
       const finalSeconds = typeof prev.seconds === 'number' && prev.seconds > 0
         ? prev.seconds
@@ -668,6 +751,7 @@
       };
 
       if (
+        !store.lectures[id] ||
         prev.seconds !== next.seconds ||
         prev.chapterName !== next.chapterName ||
         prev.chapterId !== next.chapterId ||
@@ -683,6 +767,7 @@
       }
     });
 
+    // Purge any ghost/stale lecture entries for this chapter not present on the live page
     Object.keys(store.lectures).forEach((existingId) => {
       const lec = store.lectures[existingId];
       if (lec && lec.subjectId === subjectId && lec.chapterKey === chapterKey && !activeIds.has(existingId)) {
@@ -836,6 +921,7 @@
     const panel = document.querySelector('[id*="-panel-chapters"]') || document.querySelector('main');
     if (!panel) return [];
     return [...panel.querySelectorAll('h5.ant-typography')]
+      .filter((h5) => !h5.closest('[data-pkm-ui]'))
       .map((h5) => h5.closest('.border-b') || h5.closest('.ant-card > .ant-card-body > div') || h5.parentElement?.parentElement)
       .filter(Boolean);
   };
@@ -859,6 +945,7 @@
     const badgeBorder = toRgba(primaryColor, dark ? 0.35 : 0.28);
 
     const statsByChapter = new Map();
+    const seenCanonByChapter = new Map();
     Object.values(store.lectures).forEach((lec) => {
       if (lec.subjectId !== subjectId) return;
       const key = lec.chapterKey;
@@ -870,7 +957,13 @@
           doneSec: 0,
           timedCount: 0
         });
+        seenCanonByChapter.set(key, new Set());
       }
+      const canon = canonicalLectureKey(lec.title);
+      const chapSet = seenCanonByChapter.get(key);
+      if (chapSet.has(canon)) return;
+      chapSet.add(canon);
+
       const st = statsByChapter.get(key);
       st.seenCount += 1;
       if (lec.completed) st.completed += 1;
@@ -885,7 +978,7 @@
       const titleEl = row.querySelector('h5.ant-typography');
       if (!titleEl) return;
 
-      row.querySelector('.physiko-chapter-meta')?.remove();
+      row.querySelector('.pkm-m-chapter-meta')?.remove();
 
       const headerRow = titleEl.closest('.flex.items-center') || row.querySelector('.group.flex.items-center') || row.firstElementChild;
       if (!headerRow) return;
@@ -894,7 +987,7 @@
       const titlePx = parseFloat(titleFontSize) || 16;
       const metricFontSize = `${Math.max(12, Math.min(titlePx, Math.round(titlePx * 0.9)))}px`;
 
-      const chapterTitle = titleEl.textContent.replace(/\s+/g, ' ').trim();
+      const chapterTitle = getCleanElementText(titleEl);
       const key = normalizeKey(chapterTitle);
       const st = statsByChapter.get(key) || {
         seenCount: 0,
@@ -910,18 +1003,17 @@
 
       const infoCol = titleEl.parentElement;
       if (infoCol) {
-        // Keep the native flex row intact so Tailwind gap-x-3 between "1 Topic" and
-        // our badges stays clean, while hiding "Chapter Level Qs: ..." to save space.
         const metaFlexRow = [...infoCol.children].find((el) =>
           el !== titleEl &&
-          !el.dataset?.ptBadgeRow &&
-          /topic/i.test(el.textContent || '')
+          !el.dataset?.pkmMetricsBadgeRow &&
+          !el.dataset?.pkmUi &&
+          /topic/i.test(getCleanElementText(el))
         );
 
         const targetContainer = metaFlexRow || infoCol;
         if (metaFlexRow) {
           [...metaFlexRow.children].forEach((child) => {
-            if (child.dataset?.ptBadgeRow === '1') return;
+            if (child.dataset?.pkmMetricsBadgeRow === '1' || child.dataset?.pkmUi === '1') return;
             if (/chapter\s*level\s*qs/i.test(child.textContent || '')) {
               child.style.display = 'none';
             }
@@ -938,10 +1030,13 @@
           ? `Total: ${formatCompactDuration(st.totalSec)}`
           : (expectedTotal > 0 ? `Timed: ${st.timedCount}/${expectedTotal}` : 'Total: —');
 
-        let badgeWrap = [...targetContainer.children].find((el) => el.dataset?.ptBadgeRow === '1');
+        let badgeWrap = [...targetContainer.children].find((el) => el.dataset?.pkmMetricsBadgeRow === '1');
         if (!badgeWrap) {
           badgeWrap = document.createElement('span');
-          badgeWrap.dataset.ptBadgeRow = '1';
+          badgeWrap.className = 'pkm-m-badge-row';
+          badgeWrap.dataset.pkmUi = '1';
+          badgeWrap.dataset.pkmMetrics = '1';
+          badgeWrap.dataset.pkmMetricsBadgeRow = '1';
           badgeWrap.style.cssText = metaFlexRow
             ? 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:2px;'
             : 'display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px;';
@@ -954,10 +1049,13 @@
         `;
       }
 
-      let rightSlot = [...headerRow.children].find((el) => el.dataset?.ptRightSlot === '1');
+      let rightSlot = [...headerRow.children].find((el) => el.dataset?.pkmMetricsRightSlot === '1');
       if (!rightSlot) {
         rightSlot = document.createElement('div');
-        rightSlot.dataset.ptRightSlot = '1';
+        rightSlot.className = 'pkm-m-right-slot';
+        rightSlot.dataset.pkmUi = '1';
+        rightSlot.dataset.pkmMetrics = '1';
+        rightSlot.dataset.pkmMetricsRightSlot = '1';
         headerRow.appendChild(rightSlot);
       }
 
@@ -1315,7 +1413,7 @@
       `;
 
       return `
-        <tr class="physiko-comp-row" style="border-top:1px solid ${pal.rowBorder};background:${pal.rowCommonBg};transition:background-color 0.15s ease;">
+        <tr class="pkm-m-comp-row" style="border-top:1px solid ${pal.rowBorder};background:${pal.rowCommonBg};transition:background-color 0.15s ease;">
           <td style="padding:11px 14px;color:${pal.textMuted};font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
           <td style="padding:11px 14px;font-weight:600;color:${pal.textPrimary};font-size:13.5px;">${escapeHtml(m.chapterName)}</td>
           <td style="padding:11px 14px;color:${pal.textSecondary};font-size:13px;font-weight:500;">${escapeHtml(m.subjectTitle)}</td>
@@ -1326,7 +1424,7 @@
     }).join('');
 
     return `
-      <div id="physiko-chapter-search-card" style="border:1px solid ${toRgba(pal.accent, 0.35)};border-radius:12px;background:${pal.cardBg};overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,${pal.dark ? '0.25' : '0.04'});">
+      <div id="pkm-m-chapter-search-card" style="border:1px solid ${toRgba(pal.accent, 0.35)};border-radius:12px;background:${pal.cardBg};overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,${pal.dark ? '0.25' : '0.04'});">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:${toRgba(pal.accent, pal.dark ? 0.1 : 0.05)};border-bottom:1px solid ${pal.border};">
           <div>
             <div style="font-size:15px;font-weight:700;color:${pal.textPrimary};">Chapter Search: "${escapeHtml(trimmed)}"</div>
@@ -1365,14 +1463,14 @@
     const mainEl = document.querySelector('main');
     if (!mainEl) return;
 
-    const existingView = [...mainEl.children].find((el) => el.dataset?.ptCompView === '1');
+    const existingView = [...mainEl.children].find((el) => el.dataset?.pkmMetricsCompView === '1');
 
     // Never clobber the active search input while the user is typing into it
-    if (!force && existingView && document.activeElement?.id === 'pt-chapter-search-input') {
+    if (!force && existingView && document.activeElement?.id === 'pkm-m-chapter-search-input') {
       return;
     }
 
-    mainEl.dataset.physikoComparisonOpen = '1';
+    mainEl.dataset.pkmMetricsComparisonOpen = '1';
     const store = loadStore();
     const primary = getPrimaryColor();
     const pal = getComparisonPalette(primary);
@@ -1384,9 +1482,9 @@
     }
 
     [...mainEl.children].forEach((child) => {
-      if (child.dataset?.ptCompView !== '1') {
+      if (child.dataset?.pkmMetricsCompView !== '1') {
         if (child.style.display !== 'none') {
-          child.dataset.physikoPrevDisplay = child.style.display || '';
+          child.dataset.pkmMetricsPrevDisplay = child.style.display || '';
         }
         child.style.display = 'none';
       }
@@ -1395,7 +1493,10 @@
     let view = existingView;
     if (!view) {
       view = document.createElement('div');
-      view.dataset.ptCompView = '1';
+      view.className = 'pkm-m-comp-host';
+      view.dataset.pkmUi = '1';
+      view.dataset.pkmMetrics = '1';
+      view.dataset.pkmMetricsCompView = '1';
       view.style.cssText = 'display:flex;flex-direction:column;gap:16px;width:100%;';
       mainEl.appendChild(view);
     }
@@ -1486,7 +1587,7 @@
               : `<span title="${r.curr ? '26-27 Only' : '25-26 Only'}" style="display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:${pal.pillBg};color:${pal.textMuted};border:1px solid ${pal.pillBorder};flex-shrink:0;">${r.curr ? '26-27' : '25-26'}</span>`;
 
             return `
-              <tr class="physiko-comp-row" style="border-top:1px solid ${pal.rowBorder};background:${r.isCommon ? pal.rowCommonBg : pal.rowAltBg};transition:background-color 0.15s ease;">
+              <tr class="pkm-m-comp-row" style="border-top:1px solid ${pal.rowBorder};background:${r.isCommon ? pal.rowCommonBg : pal.rowAltBg};transition:background-color 0.15s ease;">
                 <td style="padding:11px 14px;color:${pal.textMuted};font-size:12px;font-variant-numeric:tabular-nums;width:44px;text-align:center;">${idx + 1}</td>
                 <td style="padding:11px 14px;font-weight:600;color:${pal.textPrimary};font-size:13.5px;">
                   <div style="display:flex;align-items:center;gap:9px;">
@@ -1502,8 +1603,8 @@
           }).join('');
 
           return `
-            <div class="physiko-comp-card" data-base-key="${escapeHtml(pair.baseKey)}" style="border:1px solid ${pal.border};border-radius:12px;background:${pal.cardBg};overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,${pal.dark ? '0.25' : '0.03'});">
-              <button type="button" class="physiko-comp-toggle" data-base-key="${escapeHtml(pair.baseKey)}" style="width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding:15px 18px;background:${isOpen ? pal.subtleBg : pal.cardBg};border:none;cursor:pointer;text-align:left;transition:background-color 0.15s ease;">
+            <div class="pkm-m-comp-card" data-base-key="${escapeHtml(pair.baseKey)}" style="border:1px solid ${pal.border};border-radius:12px;background:${pal.cardBg};overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,${pal.dark ? '0.25' : '0.03'});">
+              <button type="button" class="pkm-m-comp-toggle" data-base-key="${escapeHtml(pair.baseKey)}" style="width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding:15px 18px;background:${isOpen ? pal.subtleBg : pal.cardBg};border:none;cursor:pointer;text-align:left;transition:background-color 0.15s ease;">
                 <div style="display:flex;align-items:center;gap:12px;min-width:0;">
                   <span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:${toRgba(pal.accent, 0.14)};color:${pal.accent};font-weight:700;font-size:12px;flex-shrink:0;">
                     ${isOpen ? '▾' : '▸'}
@@ -1576,24 +1677,24 @@
 
     view.innerHTML = `
       <style>
-        .pt-comp-wrap {
+        .pkm-m-comp-wrap {
           display: flex;
           flex-direction: column;
           gap: 16px;
           width: 100%;
           font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         }
-        .physiko-comp-row:hover {
+        .pkm-m-comp-row:hover {
           background-color: ${pal.rowHoverBg} !important;
         }
-        .physiko-comp-toggle:hover {
+        .pkm-m-comp-toggle:hover {
           background-color: ${pal.toggleHoverBg} !important;
         }
-        #pt-chapter-search-input::placeholder {
+        #pkm-m-chapter-search-input::placeholder {
           color: ${pal.textMuted};
         }
       </style>
-      <div class="pt-comp-wrap">
+      <div class="pkm-m-comp-wrap">
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:4px;width:100%;">
         <div>
           <h1 style="margin:0;font-size:21px;font-weight:700;color:${pal.textPrimary};letter-spacing:-0.01em;">Batch Comparison (2025–26 vs 2026–27)</h1>
@@ -1605,10 +1706,10 @@
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;">
           ${pairs.length > 0 ? `
-            <button type="button" id="pt-comp-expand-all" style="padding:6px 12px;border-radius:7px;border:1px solid ${pal.border};background:${pal.cardBg};color:${pal.textSecondary};font-size:12px;font-weight:600;cursor:pointer;">Expand All</button>
-            <button type="button" id="pt-comp-collapse-all" style="padding:6px 12px;border-radius:7px;border:1px solid ${pal.border};background:${pal.cardBg};color:${pal.textSecondary};font-size:12px;font-weight:600;cursor:pointer;">Collapse All</button>
+            <button type="button" id="pkm-m-comp-expand-all" style="padding:6px 12px;border-radius:7px;border:1px solid ${pal.border};background:${pal.cardBg};color:${pal.textSecondary};font-size:12px;font-weight:600;cursor:pointer;">Expand All</button>
+            <button type="button" id="pkm-m-comp-collapse-all" style="padding:6px 12px;border-radius:7px;border:1px solid ${pal.border};background:${pal.cardBg};color:${pal.textSecondary};font-size:12px;font-weight:600;cursor:pointer;">Collapse All</button>
           ` : ''}
-          <button type="button" id="pt-comp-close" style="padding:6px 12px;border-radius:7px;border:1px solid ${toRgba(pal.accent, 0.35)};background:${toRgba(pal.accent, 0.14)};color:${pal.accent};font-size:12px;font-weight:600;cursor:pointer;">Back to Portal</button>
+          <button type="button" id="pkm-m-comp-close" style="padding:6px 12px;border-radius:7px;border:1px solid ${toRgba(pal.accent, 0.35)};background:${toRgba(pal.accent, 0.14)};color:${pal.accent};font-size:12px;font-weight:600;cursor:pointer;">Back to Portal</button>
         </div>
       </div>
 
@@ -1618,16 +1719,16 @@
         </svg>
         <input
           type="text"
-          id="pt-chapter-search-input"
+          id="pkm-m-chapter-search-input"
           value="${escapeHtml(chapterSearchDraft)}"
           placeholder="Search any chapter across all teachers & batches (e.g., Conic Sections) and press Enter..."
           style="flex:1;width:100%;min-width:240px;border:none;outline:none;font-size:13.5px;color:${pal.textPrimary};background:transparent;"
         />
-        <button type="button" id="pt-chapter-search-submit" style="padding:6px 14px;border-radius:7px;border:1px solid ${primary};background:${primary};color:#fff;font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Search</button>
-        <button type="button" id="pt-chapter-search-clear" style="display:${(chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none'};padding:6px 11px;border-radius:7px;border:1px solid ${pal.border};background:${pal.pillBg};color:${pal.textSecondary};font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Clear</button>
+        <button type="button" id="pkm-m-chapter-search-submit" style="padding:6px 14px;border-radius:7px;border:1px solid ${primary};background:${primary};color:#fff;font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Search</button>
+        <button type="button" id="pkm-m-chapter-search-clear" style="display:${(chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none'};padding:6px 11px;border-radius:7px;border:1px solid ${pal.border};background:${pal.pillBg};color:${pal.textSecondary};font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0;">Clear</button>
       </div>
 
-      <div id="physiko-search-results-container" style="width:100%;">
+      <div id="pkm-m-search-results-container" style="width:100%;">
         ${renderChapterSearchResultsHtml(store, pal)}
       </div>
 
@@ -1638,22 +1739,22 @@
     `;
 
     const executeChapterSearch = () => {
-      const inputEl = view.querySelector('#pt-chapter-search-input');
+      const inputEl = view.querySelector('#pkm-m-chapter-search-input');
       chapterSearchDraft = inputEl ? inputEl.value : chapterSearchDraft;
       chapterSearchQuery = chapterSearchDraft.trim();
       renderComparisonView(true);
-      const refocused = view.querySelector('#pt-chapter-search-input');
+      const refocused = view.querySelector('#pkm-m-chapter-search-input');
       if (refocused) {
         refocused.focus();
         refocused.setSelectionRange(refocused.value.length, refocused.value.length);
       }
     };
 
-    const searchInput = view.querySelector('#pt-chapter-search-input');
+    const searchInput = view.querySelector('#pkm-m-chapter-search-input');
     if (searchInput) {
       searchInput.oninput = (e) => {
         chapterSearchDraft = e.target.value || '';
-        const clearBtn = view.querySelector('#pt-chapter-search-clear');
+        const clearBtn = view.querySelector('#pkm-m-chapter-search-clear');
         if (clearBtn) {
           clearBtn.style.display = (chapterSearchDraft || chapterSearchQuery) ? 'inline-block' : 'none';
         }
@@ -1666,22 +1767,22 @@
       };
     }
 
-    const submitSearchBtn = view.querySelector('#pt-chapter-search-submit');
+    const submitSearchBtn = view.querySelector('#pkm-m-chapter-search-submit');
     if (submitSearchBtn) {
       submitSearchBtn.onclick = () => executeChapterSearch();
     }
 
-    const clearSearchBtn = view.querySelector('#pt-chapter-search-clear');
+    const clearSearchBtn = view.querySelector('#pkm-m-chapter-search-clear');
     if (clearSearchBtn) {
       clearSearchBtn.onclick = () => {
         chapterSearchDraft = '';
         chapterSearchQuery = '';
         renderComparisonView(true);
-        setTimeout(() => view.querySelector('#pt-chapter-search-input')?.focus(), 0);
+        setTimeout(() => view.querySelector('#pkm-m-chapter-search-input')?.focus(), 0);
       };
     }
 
-    view.querySelectorAll('.physiko-comp-toggle').forEach((btn) => {
+    view.querySelectorAll('.pkm-m-comp-toggle').forEach((btn) => {
       btn.onclick = () => {
         const k = btn.getAttribute('data-base-key');
         if (openAccordions.has(k)) openAccordions.delete(k);
@@ -1690,7 +1791,7 @@
       };
     });
 
-    const expAll = view.querySelector('#pt-comp-expand-all');
+    const expAll = view.querySelector('#pkm-m-comp-expand-all');
     if (expAll) {
       expAll.onclick = () => {
         pairs.forEach((p) => openAccordions.add(p.baseKey));
@@ -1698,7 +1799,7 @@
       };
     }
 
-    const colAll = view.querySelector('#pt-comp-collapse-all');
+    const colAll = view.querySelector('#pkm-m-comp-collapse-all');
     if (colAll) {
       colAll.onclick = () => {
         openAccordions.clear();
@@ -1706,7 +1807,7 @@
       };
     }
 
-    const closeBtn = view.querySelector('#pt-comp-close');
+    const closeBtn = view.querySelector('#pkm-m-comp-close');
     if (closeBtn) {
       closeBtn.onclick = () => closeComparisonView();
     }
@@ -1717,17 +1818,17 @@
     comparisonViewOpen = false;
     const mainEl = document.querySelector('main');
     if (mainEl) {
-      delete mainEl.dataset.physikoComparisonOpen;
+      delete mainEl.dataset.pkmMetricsComparisonOpen;
       [...mainEl.children].forEach((child) => {
-        if (child.dataset?.ptCompView === '1') {
+        if (child.dataset?.pkmMetricsCompView === '1') {
           child.style.display = 'none';
         } else {
-          child.style.display = child.dataset.physikoPrevDisplay || '';
+          child.style.display = child.dataset.pkmMetricsPrevDisplay || '';
         }
       });
     }
 
-    const navItem = document.getElementById('physiko-sidebar-compare-item');
+    const navItem = document.getElementById('pkm-m-sidebar-compare-item');
     if (navItem) {
       navItem.classList.remove('ant-menu-item-selected');
     }
@@ -1736,7 +1837,7 @@
 
   const openComparisonView = () => {
     comparisonViewOpen = true;
-    const navItem = document.getElementById('physiko-sidebar-compare-item');
+    const navItem = document.getElementById('pkm-m-sidebar-compare-item');
     if (navItem) {
       navItem.classList.add('ant-menu-item-selected');
     }
@@ -1748,25 +1849,27 @@
     const sidebarMenu = document.querySelector('aside .ant-menu, .ant-layout-sider .ant-menu');
     if (!sidebarMenu) return;
 
-    if (!sidebarMenu.dataset.physikoBound) {
-      sidebarMenu.dataset.physikoBound = '1';
+    if (!sidebarMenu.dataset.pkmMetricsBound) {
+      sidebarMenu.dataset.pkmMetricsBound = '1';
       sidebarMenu.addEventListener('click', (e) => {
         const clickedItem = e.target.closest('.ant-menu-item');
-        if (clickedItem && clickedItem.id !== 'physiko-sidebar-compare-item' && comparisonViewOpen) {
+        if (clickedItem && !clickedItem.closest('[data-pkm-ui]') && comparisonViewOpen) {
           closeComparisonView();
         }
       });
     }
 
-    let item = document.getElementById('physiko-sidebar-compare-item');
+    let item = document.getElementById('pkm-m-sidebar-compare-item');
     if (!item) {
       const siblingItem = [...sidebarMenu.querySelectorAll('.ant-menu-item')].find(
-        (el) => el.id !== 'physiko-sidebar-compare-item'
+        (el) => !el.closest('[data-pkm-ui]')
       );
 
       if (siblingItem) {
         item = siblingItem.cloneNode(true);
-        item.id = 'physiko-sidebar-compare-item';
+        item.id = 'pkm-m-sidebar-compare-item';
+        item.dataset.pkmUi = '1';
+        item.dataset.pkmMetrics = '1';
         item.classList.remove('ant-menu-item-selected', 'ant-menu-item-active');
         item.removeAttribute('aria-current');
 
@@ -1787,7 +1890,9 @@
         }
       } else {
         item = document.createElement('li');
-        item.id = 'physiko-sidebar-compare-item';
+        item.id = 'pkm-m-sidebar-compare-item';
+        item.dataset.pkmUi = '1';
+        item.dataset.pkmMetrics = '1';
         item.className = 'ant-menu-item';
         item.setAttribute('role', 'menuitem');
         item.tabIndex = 0;
@@ -1879,6 +1984,16 @@
   const mergeRemote = (store, snap) => {
     let changed = false;
 
+    // Build a lookup of existing local lectures by canonical title so remote entries
+    // with minor punctuation differences (e.g. "Lecture - 01" vs "Lecture 1") update
+    // the existing local entry instead of creating an untimed ghost duplicate.
+    const localByCanon = new Map();
+    Object.values(store.lectures).forEach((lec) => {
+      if (lec && lec.subjectId && lec.chapterKey && lec.title) {
+        localByCanon.set(`${lec.subjectId}::${lec.chapterKey}::${canonicalLectureKey(lec.title)}`, lec);
+      }
+    });
+
     Object.values(snap.lectures).forEach((r) => {
       if (!isObj(r)) return;
       const subjectId = asStr(r.subjectId, 200);
@@ -1891,9 +2006,10 @@
       const sec = Number(r.seconds);
       if (!(sec >= MIN_LECTURE_SEC && sec <= MAX_LECTURE_SEC)) return;
 
-      const cur = store.lectures[id];
+      const canonKey = `${subjectId}::${chapterKey}::${canonicalLectureKey(title)}`;
+      const cur = store.lectures[id] || localByCanon.get(canonKey);
       if (!cur) {
-        store.lectures[id] = {
+        const created = {
           id,
           subjectId,
           chapterId: asStr(r.chapterId, 200) || 'unknown-chapter',
@@ -1906,6 +2022,8 @@
           ytId: null,
           recordingsUrl: null
         };
+        store.lectures[id] = created;
+        localByCanon.set(canonKey, created);
         changed = true;
       } else if (!(cur.seconds > 0)) {
         cur.seconds = Math.round(sec);
@@ -2216,7 +2334,7 @@
   };
 
   const paintSyncBadge = () => {
-    const pill = [...document.body.children].find((el) => el.dataset?.ptSyncPill === '1');
+    const pill = [...document.body.children].find((el) => el.dataset?.pkmMetricsSyncPill === '1');
     if (!pill) return;
     const dark = isDarkThemeActive();
     const primaryColor = getPrimaryColor();
@@ -2238,14 +2356,17 @@
   const ensureSyncBadge = () => {
     if (!isDomInjectionAllowed()) return;
     if (!document.body) return;
-    const existing = [...document.body.children].find((el) => el.dataset?.ptSyncPill === '1');
+    const existing = [...document.body.children].find((el) => el.dataset?.pkmMetricsSyncPill === '1');
     if (existing) {
       paintSyncBadge();
       return;
     }
 
     const pill = document.createElement('div');
-    pill.dataset.ptSyncPill = '1';
+    pill.className = 'pkm-m-sync-pill';
+    pill.dataset.pkmUi = '1';
+    pill.dataset.pkmMetrics = '1';
+    pill.dataset.pkmMetricsSyncPill = '1';
     pill.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;display:inline-flex;align-items:center;padding:5px 11px;border-radius:9999px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 1px 4px rgba(0,0,0,.12);font-size:12px;font-weight:600;user-select:none;cursor:pointer;';
     pill.addEventListener('click', () => cloudSync(true));
     document.body.appendChild(pill);
@@ -2338,63 +2459,13 @@
       .trim()
       .slice(0, 140);
 
-  const buildNamedInstallKey = (name, device, version) => {
+  const buildNamedInstallKey = (name, device) => {
     const cleanName = sanitizeFirebaseKey(name) || 'Unknown';
     const cleanDev = sanitizeFirebaseKey(device) || 'Unknown';
-    const cleanVer = sanitizeFirebaseKey(version);
-    return cleanVer ? `${cleanName} (${cleanDev} - v${cleanVer})` : `${cleanName} (${cleanDev})`;
+    return `${cleanName} (${cleanDev})`;
   };
 
-  const getHeaderUserName = () => {
-    try {
-      const header = document.querySelector('header.ant-layout-header, header');
-      if (header) {
-        // Strategy A: Header profile trigger/block that contains "(Roll no: ...)"
-        const candidates = [...header.querySelectorAll('.ant-dropdown-trigger, [role="button"], button, div, span')];
-        for (const el of candidates) {
-          if (el.closest('.anticon') || el.closest('svg')) continue;
-          const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-          if (!rawText || rawText.length > 140) continue;
-          if (!/\(\s*roll\s*no\s*:/i.test(rawText)) continue;
-          if (/\bbatch\b/i.test(rawText)) continue;
-
-          const primarySpan = [...el.querySelectorAll('span, strong')]
-            .find((sp) => {
-              if (sp.children.length > 0 || sp.closest('.anticon')) return false;
-              const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
-              return t.length >= 2 && !/roll\s*no/i.test(t) && !/^\(.*\)$/.test(t);
-            });
-
-          if (primarySpan) {
-            return primarySpan.textContent.replace(/\s+/g, ' ').trim().slice(0, 120);
-          }
-
-          const stripped = rawText.replace(/\(\s*roll\s*no\s*:[^)]*\)/gi, '').replace(/\s+/g, ' ').trim();
-          if (stripped && stripped.length >= 2) {
-            return stripped.slice(0, 120);
-          }
-        }
-
-        // Strategy B: Avatar-adjacent profile chip in <header> (some layouts omit Roll no)
-        const avatar = header.querySelector('.ant-avatar');
-        const profileWrap = avatar?.closest('.ant-dropdown-trigger, [role="button"], button, .flex, div');
-        if (profileWrap && profileWrap !== header) {
-          const leafSpans = [...profileWrap.querySelectorAll('span, strong')]
-            .filter((sp) => sp.children.length === 0 && !sp.closest('.ant-avatar') && !sp.closest('.anticon'));
-          for (const sp of leafSpans) {
-            const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
-            if (!isInvalidUserName(t) && !/roll\s*no/i.test(t) && !/^\(.*\)$/.test(t) && !/@/.test(t)) {
-              return t.slice(0, 120);
-            }
-          }
-        }
-      }
-    } catch (_) {}
-    return '';
-  };
-
-  // Strategy C (one-time fallback if DOM header didn't expose name): read public display name
-  // from portal's localStorage user JSON or unencrypted JWT payload claims.
+  // Extract public display name exclusively from portal's localStorage user JSON or JWT payload claims.
   const getStoredAuthUserName = () => {
     try {
       const pickName = (obj) => {
@@ -2518,9 +2589,9 @@
     const hasPortalHeader = Boolean(document.querySelector('header.ant-layout-header, header'));
     if (!forceOffline && !hasPortalHeader) return;
 
-    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.6';
+    const version = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? String(GM_info.script.version) : '5.3.7';
     const cachedName = !isInvalidUserName(hbState.userName) ? hbState.userName : '';
-    const liveName = cachedName || getHeaderUserName() || getStoredAuthUserName();
+    const liveName = cachedName || getStoredAuthUserName();
     const resolvedName = !isInvalidUserName(liveName) ? liveName : '';
     const hasVerifiedName = !isInvalidUserName(resolvedName);
 
@@ -2534,8 +2605,8 @@
     const updatedAtText = (versionChanged || !hbState.updatedAtText) ? formatHumanTimestamp(updatedAt) : hbState.updatedAtText;
     const device = getDeviceType();
 
-    // Keep UUID as key until a valid name is captured; promote to "Name (Device - vX_Y_Z)" once verified
-    const dbKey = hasVerifiedName ? buildNamedInstallKey(resolvedName, device, version) : rawId;
+    // Keep UUID as key until a valid name is captured; promote to "Name (Device)" once verified
+    const dbKey = hasVerifiedName ? buildNamedInstallKey(resolvedName, device) : rawId;
     const keyChanged = Boolean(hbState.dbKey && hbState.dbKey !== dbKey);
 
     const statusText = forceOffline ? `Last seen: ${formatLastOnlineTimestamp(now)}` : 'Online';
@@ -2575,7 +2646,6 @@
           '05_theme': resolvedTheme,
           '06_DateUpdated': updatedAtText,
           deviceId: rawId,
-          version,
           lastSeen: now
         };
 
@@ -2593,10 +2663,9 @@
 
     dbRequest('PUT', `stats/installs/${encodeKey(dbKey)}`, payload, '?print=silent')
       .then(() => {
-        // Clean up only the UUID or legacy un-versioned key (never delete another versioned key)
+        // Clean up the temporary UUID key once promoted to "Name (Device)"
         if (hasVerifiedName) {
-          const legacyUnversionedKey = `${sanitizeFirebaseKey(resolvedName)} (${sanitizeFirebaseKey(device)})`;
-          const oldKeys = new Set([prevKey === rawId ? rawId : '', rawId, legacyUnversionedKey].filter((k) => k && k !== dbKey));
+          const oldKeys = new Set([prevKey === rawId ? rawId : '', rawId].filter((k) => k && k !== dbKey));
           oldKeys.forEach((oldK) => {
             dbRequest('DELETE', `stats/installs/${encodeKey(oldK)}`, undefined, '?print=silent').catch(() => {});
           });
@@ -2701,7 +2770,15 @@
 
 
   let timer = null;
-  new MutationObserver(() => {
+  new MutationObserver((mutations) => {
+    const hasExternalChange = mutations.some((m) => {
+      if (m.target?.nodeType === 1 && m.target.closest('[data-pkm-ui]')) return false;
+      const nodes = [...m.addedNodes, ...m.removedNodes];
+      if (!nodes.length) return false;
+      return nodes.some((n) => n.nodeType !== 1 || (!n.hasAttribute('data-pkm-ui') && !n.closest('[data-pkm-ui]')));
+    });
+    if (!hasExternalChange) return;
+
     clearTimeout(timer);
     timer = setTimeout(run, DELAY_MUTATION_DEBOUNCE_MS);
   }).observe(document.body, { childList: true, subtree: true });
